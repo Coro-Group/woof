@@ -3,6 +3,7 @@ import type { Database } from "@/integrations/supabase/types";
 import {
   hasUnresolvedPackagePricing,
   isMissingCoatTypePricingMatch,
+  packageSizeReferencePrices,
   resolvePetPackageAmount,
 } from "@/lib/packagePurchasePricing";
 
@@ -30,7 +31,7 @@ function pet(partial: Partial<Pet> & Pick<Pet, "name">): Pet {
   return {
     id: partial.id ?? crypto.randomUUID(),
     name: partial.name,
-    size: partial.size ?? "medium",
+    size: "size" in partial ? (partial.size ?? null) : "medium",
     coat_type: partial.coat_type ?? null,
     species: partial.species ?? "dog",
     active: partial.active ?? true,
@@ -87,6 +88,42 @@ describe("isMissingCoatTypePricingMatch", () => {
     const amount = resolvePetPackageAmount(freeAddonRates, unsetPet);
     expect(amount).toBe(0);
     expect(isMissingCoatTypePricingMatch(freeAddonRates, unsetPet, amount)).toBe(false);
+  });
+});
+
+describe("packageSizeReferencePrices", () => {
+  it("lists small, medium and large instead of only the cheapest rate", () => {
+    const rows = [
+      pricing({ pet_size: "small", coat_type: "short", amount_aed: 525 }),
+      pricing({ pet_size: "medium", coat_type: "short", amount_aed: 630 }),
+      pricing({ pet_size: "large", coat_type: "short", amount_aed: 735 }),
+    ];
+    expect(packageSizeReferencePrices(rows).map((row) => `${row.label} ${row.text}`)).toEqual([
+      "Small AED 525.00",
+      "Medium AED 630.00",
+      "Large AED 735.00",
+    ]);
+  });
+
+  it("keeps Summer Splash coat prices apart when one size has both coats", () => {
+    const rows = [
+      pricing({ pet_size: "small", coat_type: "short", amount_aed: 525 }),
+      pricing({ pet_size: "small", coat_type: "long", amount_aed: 656.25 }),
+    ];
+    expect(packageSizeReferencePrices(rows)[0]?.text).toBe("short AED 525.00 / long AED 656.25");
+  });
+});
+
+describe("resolvePetPackageAmount size", () => {
+  const bySize = [
+    pricing({ pet_size: "small", coat_type: null, amount_aed: 1050 }),
+    pricing({ pet_size: "medium", coat_type: null, amount_aed: 1260 }),
+    pricing({ pet_size: "large", coat_type: null, amount_aed: 1470 }),
+  ];
+
+  it("uses the pet's size and does not fall back to small", () => {
+    expect(resolvePetPackageAmount(bySize, pet({ name: "Rex", size: "large" }))).toBe(1470);
+    expect(resolvePetPackageAmount(bySize, pet({ name: "Unset", size: null }))).toBeNull();
   });
 });
 

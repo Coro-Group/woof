@@ -21,6 +21,7 @@ import { PET_SIZE_COLUMNS, formatPackageIncludes } from "@/lib/packageCatalog";
 import {
   hasUnresolvedPackagePricing,
   isMissingCoatTypePricingMatch,
+  packageSizeReferencePrices,
   resolvePetPackageAmount,
 } from "@/lib/packagePurchasePricing";
 import { useGroomingPackageCatalog } from "@/hooks/useGroomingPackages";
@@ -35,6 +36,7 @@ import {
 
 import { INVOICE_PAYMENT_METHOD_OPTIONS, type PaymentMethod } from "@/lib/paymentMethod";
 type Pet = Pick<Database["public"]["Tables"]["pets"]["Row"], "id" | "name" | "size" | "coat_type" | "species" | "active">;
+type PetSize = NonNullable<Pet["size"]>;
 type PackageDef = Database["public"]["Tables"]["package_definitions"]["Row"];
 type PackagePricing = Database["public"]["Tables"]["package_pricing"]["Row"];
 
@@ -101,6 +103,7 @@ export function PurchasePackageDialog({
   );
   const [issueDate, setIssueDate] = useState(() => format(new Date(), "yyyy-MM-dd"));
   const [applyMultiPetDiscount, setApplyMultiPetDiscount] = useState(false);
+  const [sizeChoiceByPet, setSizeChoiceByPet] = useState<Record<string, PetSize>>({});
   const [payment, setPayment] = useState<{ invoiceId: string; total: number; ownerId: string } | null>(null);
   const [payOpen, setPayOpen] = useState(false);
 
@@ -204,19 +207,24 @@ export function PurchasePackageDialog({
     return packagePricing.filter((row) => row.package_def_id === selectedPackage.id && row.is_active);
   }, [packagePricing, selectedPackage]);
 
+  const sizeForPet = (pet: Pet): PetSize | null => pet.size ?? sizeChoiceByPet[pet.id] ?? null;
+
   const perPetPreview = useMemo(() => {
     if (!selectedPackage) return [];
     return pets
       .filter((pet) => selectedPetIds.includes(pet.id))
       .map((pet) => {
-        const amount = resolvePetPackageAmount(packagePrices, pet);
+        const pricedPet = { ...pet, size: pet.size ?? sizeChoiceByPet[pet.id] ?? null };
+        const amount = resolvePetPackageAmount(packagePrices, pricedPet);
         return {
           pet,
           amount,
-          missingCoatType: isMissingCoatTypePricingMatch(packagePrices, pet, amount),
+          size: pricedPet.size,
+          missingSize: pricedPet.size == null && packagePrices.some((row) => row.pet_size != null),
+          missingCoatType: isMissingCoatTypePricingMatch(packagePrices, pricedPet, amount),
         };
       });
-  }, [pets, selectedPetIds, packagePrices, selectedPackage]);
+  }, [pets, selectedPetIds, packagePrices, selectedPackage, sizeChoiceByPet]);
 
   const hasUnresolvedPricing = useMemo(
     () => hasUnresolvedPackagePricing(perPetPreview),
@@ -306,6 +314,7 @@ export function PurchasePackageDialog({
     setCustomServiceCode("daycare_full_day");
     setIssueDate(format(new Date(), "yyyy-MM-dd"));
     setApplyMultiPetDiscount(false);
+    setSizeChoiceByPet({});
   };
 
   const handleCustomIssue = async () => {
@@ -380,13 +389,29 @@ export function PurchasePackageDialog({
       return;
     }
     if (hasUnresolvedPricing) {
+      const missingSizePet = perPetPreview.find((row) => row.missingSize)?.pet;
       const missingCoatPet = perPetPreview.find((row) => row.missingCoatType)?.pet;
       toast.error(
-        missingCoatPet
-          ? `Coat type not set for ${missingCoatPet.name} — set it on the pet's profile to see pricing.`
-          : "One or more selected pets have no pricing match. Fix pet details before purchasing.",
+        missingSizePet
+          ? `Choose Small, Medium, or Large for ${missingSizePet.name}.`
+          : missingCoatPet
+            ? `Coat type not set for ${missingCoatPet.name} — set it on the pet's profile to see pricing.`
+            : "One or more selected pets have no pricing match. Fix pet details before purchasing.",
       );
       return;
+    }
+
+    if (packagePrices.some((row) => row.pet_size != null)) {
+    for (const pet of pets.filter((row) => selectedPetIds.includes(row.id))) {
+      if (pet.size) continue;
+      const chosen = sizeForPet(pet);
+      if (!chosen) continue;
+      const { error: sizeErr } = await supabase.from("pets").update({ size: chosen }).eq("id", pet.id);
+      if (sizeErr) {
+        toast.error(`Could not save the size for ${pet.name}.`);
+        return;
+      }
+    }
     }
 
     setIsSubmitting(true);
@@ -624,9 +649,12 @@ export function PurchasePackageDialog({
                     <p className="text-xs uppercase tracking-wide text-muted-foreground">{CATEGORY_LABELS[category] ?? category}</p>
                     <div className="grid gap-2 md:grid-cols-2">
                       {defs.map((pkg) => {
-                        const minPrice = packagePricing
-                          .filter((r) => r.package_def_id === pkg.id && r.is_active)
-                          .reduce<number | null>((acc, cur) => (acc === null ? cur.amount_aed : Math.min(acc, cur.amount_aed)), null);
+                        const pkgRates = packagePricing.filter((r) => r.package_def_id === pkg.id && r.is_active);
+                        const sizePrices = packageSizeReferencePrices(pkgRates);
+                        const minPrice = pkgRates.reduce<number | null>(
+                          (acc, cur) => (acc === null ? cur.amount_aed : Math.min(acc, cur.amount_aed)),
+                          null,
+                        );
                         return (
                           <button
                             key={pkg.id}
@@ -646,7 +674,16 @@ export function PurchasePackageDialog({
                             ) : null}
                             <div className="mt-2 flex items-center gap-2 flex-wrap">
                               <Badge variant="outline">{pkg.validity_months} month{pkg.validity_months === 1 ? "" : "s"}</Badge>
-                              {minPrice !== null ? <Badge variant="secondary">from AED {minPrice.toFixed(2)}</Badge> : null}
+                              {sizePrices.length > 0 ? (
+                                <span
+                                  className="text-xs text-muted-foreground"
+                                  data-testid={`purchase-pkg-size-prices-${pkg.code}`}
+                                >
+                                  {sizePrices.map((tier) => `${tier.label} ${tier.text}`).join(" · ")}
+                                </span>
+                              ) : minPrice !== null ? (
+                                <Badge variant="secondary">from AED {minPrice.toFixed(2)}</Badge>
+                              ) : null}
                             </div>
                           </button>
                         );
@@ -680,13 +717,14 @@ export function PurchasePackageDialog({
                     <TableBody>
                       <TableRow>
                         <TableCell className="text-sm font-medium">{selectedGroomingCatalog.display_name}</TableCell>
-                        {PET_SIZE_COLUMNS.map((col) => (
-                          <TableCell key={col.size} className="text-right text-sm tabular-nums">
-                            {selectedGroomingCatalog.prices[col.size]
-                              ? `AED ${selectedGroomingCatalog.prices[col.size]!.amount_aed.toFixed(2)}`
-                              : "—"}
-                          </TableCell>
-                        ))}
+                        {PET_SIZE_COLUMNS.map((col) => {
+                          const tier = packageSizeReferencePrices(packagePrices).find((row) => row.size === col.size);
+                          return (
+                            <TableCell key={col.size} className="text-right text-sm tabular-nums">
+                              {tier?.text && tier.text !== "—" ? tier.text : "—"}
+                            </TableCell>
+                          );
+                        })}
                         <TableCell className="text-center">
                           <Badge variant="outline">{selectedGroomingCatalog.validity_months}m</Badge>
                         </TableCell>
@@ -714,18 +752,42 @@ export function PurchasePackageDialog({
                       ? true
                       : selectedPackage.applicable_species.includes(pet.species);
                   const sizeRequired = !isCustom && packagePrices.some((p) => p.pet_size !== null);
-                  const sizeBlocked = sizeRequired && !pet.size;
-                  const disabled = !speciesAllowed || sizeBlocked;
+                  const needsSizeChoice = sizeRequired && !pet.size;
+                  const disabled = !speciesAllowed;
                   const checked = selectedPetIds.includes(pet.id);
                   return (
-                    <div key={pet.id} className={`flex items-center justify-between rounded-md border p-3 ${disabled ? "opacity-60" : ""}`}>
-                      <div>
-                        <p className="font-medium">{pet.name}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {pet.species} · {pet.size ?? "size unset"} · {pet.coat_type ?? "coat unset"}
-                        </p>
+                    <div key={pet.id} className={`flex items-center justify-between gap-3 rounded-md border p-3 ${disabled ? "opacity-60" : ""}`}>
+                      <div className="min-w-0 space-y-2">
+                        <div>
+                          <p className="font-medium">{pet.name}</p>
+                          <p className="text-xs text-muted-foreground">
+                            {pet.species} · {pet.size ?? "size unset"} · {pet.coat_type ?? "coat unset"}
+                          </p>
+                        </div>
                         {!speciesAllowed ? <p className="text-xs text-destructive">Species not eligible for this package.</p> : null}
-                        {sizeBlocked ? <p className="text-xs text-destructive">Set pet size before purchasing this package.</p> : null}
+                        {needsSizeChoice ? (
+                          <div className="space-y-1">
+                            <Label className="text-xs">Dog size</Label>
+                            <Select
+                              value={sizeChoiceByPet[pet.id]}
+                              onValueChange={(value) =>
+                                setSizeChoiceByPet((prev) => ({ ...prev, [pet.id]: value as PetSize }))
+                              }
+                            >
+                              <SelectTrigger
+                                className="h-8 w-40"
+                                data-testid={`purchase-pkg-size-${pet.id}`}
+                              >
+                                <SelectValue placeholder="Choose size" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="small">Small</SelectItem>
+                                <SelectItem value="medium">Medium</SelectItem>
+                                <SelectItem value="large">Large</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        ) : null}
                       </div>
                       <Checkbox
                         data-testid={`purchase-pkg-pet-checkbox-${pet.id}`}
@@ -819,10 +881,14 @@ export function PurchasePackageDialog({
                           className={row.amount == null ? "text-destructive" : undefined}
                           data-testid={`purchase-pkg-price-amount-${row.pet.id}`}
                         >
-                          {row.amount == null ? "—" : `AED ${row.amount.toFixed(2)}`}
+                          {row.amount == null
+                            ? "—"
+                            : `AED ${row.amount.toFixed(2)}${row.size ? ` · ${row.size}` : ""}`}
                         </span>
                       </div>
-                      {row.missingCoatType ? (
+                      {row.missingSize ? (
+                        <p className="text-xs text-destructive">Choose Small, Medium, or Large. Size is not assumed.</p>
+                      ) : row.missingCoatType ? (
                         <p
                           className="text-xs text-destructive"
                           data-testid={`purchase-pkg-missing-coat-${row.pet.id}`}

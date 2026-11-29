@@ -20,6 +20,7 @@ import { MULTIPLE_SERVICES_LABEL, serviceRevenueShare } from "@/lib/sameDayServi
 import { supabase } from "@/integrations/supabase/client";
 import type { Database } from "@/integrations/supabase/types";
 import { withoutDogSizeColumn } from "@/lib/dogSizeNotes";
+import { normalizeClockTime, recentCreateCutoffIso, reuseRecentCall } from "@/lib/recentCreate";
 import {
   GROOMING_WORKFLOW_STATUSES,
   timestampClearsForUndoTo,
@@ -168,24 +169,56 @@ export function useGroomingGlobalSearch(searchTerm: string) {
   });
 }
 
+async function findRecentGroomingAppointment(row: {
+  pet_id: string;
+  appointment_date: string;
+  appointment_time?: string | null;
+  service: GroomingInsert["service"];
+}): Promise<GroomingRow | null> {
+  const { data, error } = await supabase
+    .from("grooming_appointments")
+    .select("*")
+    .eq("pet_id", row.pet_id)
+    .eq("appointment_date", row.appointment_date)
+    .eq("service", row.service)
+    .gte("created_at", recentCreateCutoffIso())
+    .order("created_at", { ascending: false })
+    .limit(5);
+  if (error) throw error;
+  const time = normalizeClockTime(row.appointment_time);
+  return (data ?? []).find((existing) => normalizeClockTime(existing.appointment_time) === time) ?? null;
+}
+
 export function useCreateGroomingAppointment() {
   const qc = useQueryClient();
 
   return useMutation({
     mutationFn: async (row: GroomingInsert) => {
-      const payload = withoutDogSizeColumn(row);
-      const { data, error } = await supabase
-        .from("grooming_appointments")
-        .insert({
-          ...payload,
-          status: row.status ?? "new",
-          no_show: row.no_show ?? false,
-        })
-        .select()
-        .single();
+      const key = [
+        "grooming",
+        row.pet_id,
+        row.appointment_date,
+        normalizeClockTime(row.appointment_time),
+        row.service,
+      ].join("|");
+      return reuseRecentCall(key, async () => {
+        const existing = await findRecentGroomingAppointment(row);
+        if (existing) return existing;
 
-      if (error) throw error;
-      return data as GroomingRow;
+        const payload = withoutDogSizeColumn(row);
+        const { data, error } = await supabase
+          .from("grooming_appointments")
+          .insert({
+            ...payload,
+            status: row.status ?? "new",
+            no_show: row.no_show ?? false,
+          })
+          .select()
+          .single();
+
+        if (error) throw error;
+        return data as GroomingRow;
+      });
     },
     onSuccess: (data) => {
       invalidateGrooming(qc, {

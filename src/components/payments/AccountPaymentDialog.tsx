@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { reuseRecentCall } from "@/lib/recentCreate";
 import {
   Dialog,
   DialogContent,
@@ -85,6 +86,7 @@ export function AccountPaymentDialog({
   const [method, setMethod] = useState<ExternalPaymentMethod>("card");
   const [staffName, setStaffName] = useState(defaultStaffName ?? "");
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -101,6 +103,7 @@ export function AccountPaymentDialog({
   const remainingAfter = roundAed(totalDue - totalCollecting);
 
   const handleConfirm = async () => {
+    if (submittingRef.current) return;
     const trimmedStaff = staffName.trim();
     if (!trimmedStaff) {
       toast.error("Enter staff name");
@@ -119,16 +122,23 @@ export function AccountPaymentDialog({
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
-      const { data, error } = await supabase.rpc("collect_account_payment", {
-        p_owner_id: ownerId,
-        p_wallet_amount: walletNum,
-        p_external_amount: cardNum,
-        p_external_method: cardNum > 0 ? method : null,
-        p_performed_by: trimmedStaff,
-      });
-      if (error) throw error;
+      const data = await reuseRecentCall(
+        `account-payment:${ownerId}:${walletNum}:${cardNum}:${method}`,
+        async () => {
+          const { data: collected, error } = await supabase.rpc("collect_account_payment", {
+            p_owner_id: ownerId,
+            p_wallet_amount: walletNum,
+            p_external_amount: cardNum,
+            p_external_method: cardNum > 0 ? method : null,
+            p_performed_by: trimmedStaff,
+          });
+          if (error) throw error;
+          return collected;
+        },
+      );
 
       const result = data as unknown as CollectAccountPaymentResult;
       const invoiceCount = result.invoices_affected ?? 0;
@@ -167,6 +177,7 @@ export function AccountPaymentDialog({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Payment failed");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

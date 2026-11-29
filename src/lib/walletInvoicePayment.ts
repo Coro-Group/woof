@@ -118,6 +118,14 @@ export async function payInvoiceFromWallet(
   if (!res.success) {
     return { success: false, error: res.error, ownerId };
   }
+  if (res.reused) {
+    return {
+      success: true,
+      amountCharged: 0,
+      newWalletBalance: res.closingBalance ?? walletBalance,
+      ownerId,
+    };
+  }
 
   const newWalletBalance = res.closingBalance ?? roundAed(walletBalance - chargeAmount);
 

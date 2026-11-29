@@ -45,6 +45,7 @@ import {
 } from "@/hooks/useGroomingCapacity";
 import { useGroomingManualFeeBounds } from "@/hooks/useGroomingManualFeeBounds";
 import { ownerDisplayName, createServiceInvoice } from "@/lib/bookingUtils";
+import { isReusedCreate } from "@/lib/recentCreate";
 import {
   groomingBookingLinkPetIds,
   isGroomingLinkableToBooking,
@@ -140,6 +141,8 @@ export function GroomingNewAppointmentSheet({
   groomingStations,
 }: Props) {
   const createAppt = useCreateGroomingAppointment();
+  const saveLock = useRef(false);
+  const [saving, setSaving] = useState(false);
   const { data: manualFeeBounds } = useGroomingManualFeeBounds(open);
 
   const mattingDefault =
@@ -362,7 +365,11 @@ export function GroomingNewAppointmentSheet({
   }, [open, selectedBooking, bookingId, selectedPetIds, drafts, linkGroomingDate]);
 
   const performCreate = async (overrideReason?: string) => {
-    if (createAppt.isPending) return;
+    if (saveLock.current) return;
+    saveLock.current = true;
+    setSaving(true);
+    const startedAt = Date.now();
+    try {
     if (!ownerId) {
       toast.error("Select a client.");
       return;
@@ -441,6 +448,7 @@ export function GroomingNewAppointmentSheet({
 
     try {
       const createdRows = [];
+      const newAppointmentIds = new Set<string>();
       const consumedCreditByPet: Record<string, { package_name: string }> = {};
       const chargeByPet: Record<string, number> = {};
       const warningsMap = new Map(
@@ -454,6 +462,8 @@ export function GroomingNewAppointmentSheet({
 
         const appt = await createAppt.mutateAsync(insert);
         createdRows.push(appt);
+        if (isReusedCreate(appt.created_at, startedAt)) continue;
+        newAppointmentIds.add(appt.id);
 
         const draft = drafts[petId];
         const petWarnings = warningsMap.get(petId) ?? [];
@@ -556,6 +566,7 @@ export function GroomingNewAppointmentSheet({
 
       try {
         for (const appt of createdRows) {
+          if (!newAppointmentIds.has(appt.id)) continue;
           const draft = drafts[appt.pet_id];
           const petName = pets.find((p) => p.id === appt.pet_id)?.name ?? "Pet";
           const svcLabel = draft
@@ -611,6 +622,10 @@ export function GroomingNewAppointmentSheet({
             ? String((e as { message: string }).message)
             : "Could not create.";
       toast.error(msg);
+    }
+    } finally {
+      saveLock.current = false;
+      setSaving(false);
     }
   };
 
@@ -821,9 +836,9 @@ export function GroomingNewAppointmentSheet({
               type="button"
               data-testid="grooming-save-appointment-btn"
               onClick={() => void performCreate()}
-              disabled={createAppt.isPending || selectedPetIds.length === 0}
+              disabled={saving || createAppt.isPending || selectedPetIds.length === 0}
             >
-              {createAppt.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {(saving || createAppt.isPending) && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
               Save appointment
             </Button>
           </SheetFooter>
@@ -834,7 +849,7 @@ export function GroomingNewAppointmentSheet({
         open={conflictDialogOpen}
         onOpenChange={setConflictDialogOpen}
         conflicts={pendingConflicts}
-        isPending={createAppt.isPending}
+        isPending={saving || createAppt.isPending}
         onConfirm={(reason) => void performCreate(reason)}
       />
     </>

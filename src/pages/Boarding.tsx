@@ -1,4 +1,4 @@
-import { memo, useState, useMemo, useEffect, useCallback } from "react";
+import { memo, useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -150,6 +150,7 @@ import {
   ownerDisplayName,
   validateBoardingDateRange,
 } from "@/lib/bookingUtils";
+import { isReusedCreate } from "@/lib/recentCreate";
 import {
   formatSyncBoardingInvoiceToast,
   syncBoardingBookingInvoice,
@@ -1755,6 +1756,8 @@ export const DogBoardingCalendar = memo(function DogBoardingCalendar({
 
   // mutations
   const createBooking = useCreateBooking();
+  const saveBookingLock = useRef(false);
+  const [savingBooking, setSavingBooking] = useState(false);
   const updateBooking = useUpdateBooking();
 
   const { data: transportRates = [] } = useQuery({
@@ -2049,21 +2052,33 @@ export const DogBoardingCalendar = memo(function DogBoardingCalendar({
 
   const handleCreateBooking = (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveBookingLock.current) return;
+    saveBookingLock.current = true;
+    setSavingBooking(true);
+    const startedAt = Date.now();
+    const releaseSave = () => {
+      saveBookingLock.current = false;
+      setSavingBooking(false);
+    };
     if (!form.owner_id) {
       toast.error("Select an owner for this booking");
+      releaseSave();
       return;
     }
     if (!form.check_in_date || !form.check_out_date) {
       toast.error("Check-in and check-out dates are required");
+      releaseSave();
       return;
     }
     const dateErr = validateBoardingDateRange(form.check_in_date, form.check_out_date);
     if (dateErr) {
       toast.error(dateErr);
+      releaseSave();
       return;
     }
     if (form.pet_ids.length === 0) {
       toast.error("Select at least one pet for this stay");
+      releaseSave();
       return;
     }
 
@@ -2079,6 +2094,7 @@ export const DogBoardingCalendar = memo(function DogBoardingCalendar({
           ? `${names} ${missingProfilePetNames.length === 1 ? "has" : "have"} no size on the profile — choose a size for this stay.`
           : "Select dog size for this stay",
       );
+      releaseSave();
       return;
     }
     const catInSelection = form.pet_ids.some(
@@ -2086,6 +2102,7 @@ export const DogBoardingCalendar = memo(function DogBoardingCalendar({
     );
     if (catInSelection) {
       toast.error("Cats cannot be booked for boarding in Woof");
+      releaseSave();
       return;
     }
     const selectedRoom = assignableDogRooms.find((r) => r.id === form.room_id);
@@ -2141,6 +2158,13 @@ export const DogBoardingCalendar = memo(function DogBoardingCalendar({
 
     createBooking.mutate(payload, {
       onSuccess: async (booking) => {
+        if (isReusedCreate(booking.created_at, startedAt)) {
+          toast.success("Booking created");
+          sessionStorage.removeItem(BOARDING_DRAFT_KEY);
+          setNewBookingOpen(false);
+          releaseSave();
+          return;
+        }
         if (booking.room_id) {
           const { error: moveErr } = await supabase.rpc("move_boarding_room", {
             p_booking_id: booking.id,
@@ -2204,7 +2228,7 @@ export const DogBoardingCalendar = memo(function DogBoardingCalendar({
           });
         }
 
-        createBookingInvoice({
+        void createBookingInvoice({
           bookingId: booking.id,
           ownerId: form.owner_id,
           serviceType: "boarding",
@@ -2229,16 +2253,19 @@ export const DogBoardingCalendar = memo(function DogBoardingCalendar({
             toast.error("Invoice not created", {
               description: extractErrorMessage(err),
             });
-          });
+          })
+          .finally(releaseSave);
       },
-      onError: (err) =>
+      onError: (err) => {
         showCreateBookingErrorToast({
           err,
           navigate,
           ownerId: form.owner_id,
           petId: form.pet_ids[0],
           petName: ownerPets.find((p) => p.id === form.pet_ids[0])?.name,
-        }),
+        });
+        releaseSave();
+      },
     });
   };
 
@@ -3172,9 +3199,9 @@ export const DogBoardingCalendar = memo(function DogBoardingCalendar({
               data-testid="boarding-save-booking-btn"
               type="submit"
               className="w-full"
-              disabled={createBooking.isPending}
+              disabled={savingBooking || createBooking.isPending}
             >
-              {createBooking.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {(savingBooking || createBooking.isPending) && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
               Save Booking
             </Button>
           </form>

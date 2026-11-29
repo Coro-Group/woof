@@ -17,6 +17,7 @@ import {
 import { isSameDayMergeableService } from "@/lib/sameDayServiceInvoice";
 import { netFromGrossInclusive, vatAmountFromGrossInclusive } from "@/lib/vatConfig";
 import { roundAed } from "@/lib/money";
+import { recentCreateCutoffIso, reuseRecentCall, sameInvoiceLine } from "@/lib/recentCreate";
 
 export { MAX_BOARDING_STAY_NIGHTS } from "@/lib/boardingLimits";
 
@@ -148,12 +149,56 @@ export interface CreateServiceInvoiceParams {
   dueDate?: string;
 }
 
+async function linesNotCreatedRecently(
+  db: SupabaseClient<Database>,
+  invoiceId: string,
+  lines: ServiceInvoiceLineItem[],
+): Promise<ServiceInvoiceLineItem[]> {
+  if (lines.length === 0) return lines;
+  const { data, error } = await db
+    .from("invoice_line_items")
+    .select("description, quantity, unit_price, pricing_key, service_type")
+    .eq("invoice_id", invoiceId)
+    .gte("created_at", recentCreateCutoffIso());
+  if (error) throw error;
+  const recent = data ?? [];
+  return lines.filter((line) => !recent.some((existing) => sameInvoiceLine(existing, line)));
+}
+
 async function appendLinesToOpenInvoice(
   db: SupabaseClient<Database>,
   invoice: { id: string; service_type: string | null },
   serviceType: string,
   lines: ServiceInvoiceLineItem[],
 ): Promise<string> {
+  return reuseRecentCall(`invoice-lines:${invoice.id}:${lineIdentity(lines)}`, () =>
+    appendFreshLines(db, invoice, serviceType, lines),
+  );
+}
+
+function lineIdentity(lines: ServiceInvoiceLineItem[]): string {
+  return lines
+    .map((line) =>
+      [
+        line.description,
+        line.quantity,
+        line.unitPrice,
+        line.pricingKey ?? "",
+        line.serviceType ?? "",
+      ].join("~"),
+    )
+    .join("|");
+}
+
+async function appendFreshLines(
+  db: SupabaseClient<Database>,
+  invoice: { id: string; service_type: string | null },
+  serviceType: string,
+  lines: ServiceInvoiceLineItem[],
+): Promise<string> {
+  const fresh = await linesNotCreatedRecently(db, invoice.id, lines);
+  if (fresh.length === 0) return invoice.id;
+
   const { data: existingLines, error: sortErr } = await db
     .from("invoice_line_items")
     .select("sort_order")
@@ -163,7 +208,7 @@ async function appendLinesToOpenInvoice(
   if (sortErr) throw sortErr;
 
   const maxSort = existingLines?.[0]?.sort_order ?? -1;
-  const lineRows = lines.map((li, i) => {
+  const lineRows = fresh.map((li, i) => {
     const quantity = li.quantity;
     const lineTotal = li.unitPrice * quantity;
     return {
@@ -229,6 +274,49 @@ export async function createServiceInvoice(
   const dueDate =
     dueDateOverride ??
     (checkInDate ? invoiceDueDateAtCheckIn(checkInDate) : invoiceDueDateToday());
+
+  return reuseRecentCall(
+    `service-invoice:${ownerId}:${serviceType}:${dueDate}:${lineIdentity(normalizedLines)}`,
+    () =>
+      writeServiceInvoice(db, {
+        ownerId,
+        serviceType,
+        referenceId,
+        notes,
+        invoiceStatus,
+        skipMemberDiscount,
+        dueDate,
+        subtotal,
+        normalizedLines,
+      }),
+  );
+}
+
+async function writeServiceInvoice(
+  db: SupabaseClient<Database>,
+  params: {
+    ownerId: string;
+    serviceType: string;
+    referenceId: string;
+    notes?: string | null;
+    invoiceStatus: "draft" | "finalised" | "outstanding";
+    skipMemberDiscount: boolean;
+    dueDate: string;
+    subtotal: number;
+    normalizedLines: ServiceInvoiceLineItem[];
+  },
+): Promise<string> {
+  const {
+    ownerId,
+    serviceType,
+    referenceId,
+    notes,
+    invoiceStatus,
+    skipMemberDiscount,
+    dueDate,
+    subtotal,
+    normalizedLines,
+  } = params;
 
   if (isSameDayMergeableService(serviceType)) {
     const existing = await findOpenSameDayServiceInvoice(db, ownerId, dueDate);

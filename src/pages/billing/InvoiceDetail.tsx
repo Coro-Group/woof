@@ -127,6 +127,8 @@ export default function InvoiceDetailPage() {
   /** Sync guard — isPending alone loses to double-clicks before re-render. */
   const externalPayBusyRef = useRef(false);
   const [externalPayBusy, setExternalPayBusy] = useState(false);
+  const walletPayLock = useRef(false);
+  const [walletPayBusy, setWalletPayBusy] = useState(false);
 
   const handlePrint = useCallback(() => {
     if (!id) return;
@@ -322,7 +324,10 @@ export default function InvoiceDetailPage() {
   const externalPaySubmitting = externalPayBusy || externalPay.isPending;
 
   const doWalletPay = async () => {
+    if (walletPayLock.current) return;
     if (!performedBy.trim()) return toast.error("Staff name is required.");
+    walletPayLock.current = true;
+    setWalletPayBusy(true);
     try {
       const result = await walletPay.mutateAsync({ invoiceId: inv.id, performedBy: performedBy.trim() });
       if ((result.amount_charged ?? 0) <= 0) {
@@ -337,6 +342,9 @@ export default function InvoiceDetailPage() {
       refetch();
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Wallet payment failed.");
+    } finally {
+      walletPayLock.current = false;
+      setWalletPayBusy(false);
     }
   };
 
@@ -734,7 +742,7 @@ export default function InvoiceDetailPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setWalletOpen(false)}>Cancel</Button>
-            <Button type="button" onClick={doWalletPay} disabled={walletPay.isPending}>{walletPay.isPending ? "Processing..." : "Confirm payment"}</Button>
+            <Button type="button" onClick={doWalletPay} disabled={walletPayBusy || walletPay.isPending}>{walletPayBusy || walletPay.isPending ? "Processing..." : "Confirm payment"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

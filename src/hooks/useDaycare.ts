@@ -13,6 +13,7 @@ import {
 } from "@/lib/daycareSharedPool";
 import { ownerMemberTierFromFlags, type OwnerMemberTier } from "@/lib/memberTier";
 import { withoutSupersededInvoices } from "@/lib/invoiceStatus";
+import { recentCreateCutoffIso, reuseRecentCall } from "@/lib/recentCreate";
 
 type DaycareSession = Database["public"]["Tables"]["daycare_sessions"]["Row"];
 type DaycareSessionInsert = Database["public"]["Tables"]["daycare_sessions"]["Insert"];
@@ -475,16 +476,20 @@ export function useAddDaycareDay() {
       checked_in_at,
       allow_expired_credit,
     }: AddDaycareDayPayload) => {
-      // Prevent duplicate same-day check-ins for the same pet.
+      return reuseRecentCall(`daycare:${pet_id}:${session_date}`, async () => {
+      // A second identical check-in within 30 seconds returns the session just created.
       const { data: existing, error: existingErr } = await supabase
         .from("daycare_sessions")
-        .select("id")
+        .select("*")
         .eq("pet_id", pet_id)
         .eq("session_date", session_date)
+        .order("created_at", { ascending: false })
         .limit(1);
 
       if (existingErr) throw existingErr;
-      if ((existing?.length ?? 0) > 0) {
+      const prior = existing?.[0];
+      if (prior) {
+        if (prior.created_at >= recentCreateCutoffIso()) return prior as DaycareSession;
         throw new Error("Pet is already checked in for this date");
       }
 
@@ -532,6 +537,7 @@ export function useAddDaycareDay() {
       }
 
       return session as DaycareSession;
+      });
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["daycare_sessions"] });

@@ -168,6 +168,16 @@ export async function recordExternalInvoicePayment(
     confirmDuplicate: params.confirmDuplicate,
     client: supabase,
   });
+  if (dual.reused) {
+    return {
+      success: true,
+      ownerId: invoice.owner_id,
+      amountRecorded: 0,
+      newAmountPaid: alreadyPaid,
+      partial,
+    };
+  }
+
   if (!dual.success) {
     const err = dual.error || "Could not record payment.";
     if (isDuplicatePaymentRejectedError(err)) {

@@ -5,6 +5,7 @@ import { supabase } from "@/integrations/supabase/client";
 import type { Database } from "@/integrations/supabase/types";
 import { extractErrorMessage } from "@/lib/bookingAvailabilityErrors";
 import { withoutDogSizeColumn } from "@/lib/dogSizeNotes";
+import { recentCreateCutoffIso, reuseRecentCall, sameIdSet } from "@/lib/recentCreate";
 import { PET_CARE_NOTES_SELECT } from "@/lib/petCareNotes";
 
 type Booking = Database["public"]["Tables"]["bookings"]["Row"];
@@ -488,6 +489,72 @@ export function useDeleteRoom() {
   });
 }
 
+async function insertBookingOrReuse(
+  payload: BookingInsert,
+  petIds: string[],
+  petCareByPetId: CreateBookingPayload["pet_care_by_pet_id"],
+): Promise<Booking> {
+  let recentQuery = supabase
+    .from("bookings")
+    .select("*")
+    .eq("owner_id", payload.owner_id)
+    .eq("check_in_date", payload.check_in_date)
+    .eq("check_out_date", payload.check_out_date)
+    .eq("booking_type", payload.booking_type ?? "boarding")
+    .gte("created_at", recentCreateCutoffIso())
+    .order("created_at", { ascending: false })
+    .limit(5);
+  recentQuery = payload.room_id
+    ? recentQuery.eq("room_id", payload.room_id)
+    : recentQuery.is("room_id", null);
+  if (payload.boarding_type) recentQuery = recentQuery.eq("boarding_type", payload.boarding_type);
+
+  const { data: recent, error: recentErr } = await recentQuery;
+  if (recentErr) throw recentErr;
+
+  for (const candidate of recent ?? []) {
+    const { data: linked, error: petsErr } = await supabase
+      .from("booking_pets")
+      .select("pet_id")
+      .eq("booking_id", candidate.id);
+    if (petsErr) throw petsErr;
+    if (sameIdSet((linked ?? []).map((row) => row.pet_id), petIds)) {
+      return candidate;
+    }
+  }
+
+  const { data: booking, error: bookingError } = await supabase
+    .from("bookings")
+    .insert(payload)
+    .select()
+    .single();
+
+  if (bookingError) {
+    throw bookingError;
+  }
+
+  if (petIds.length > 0) {
+    const bookingPets: BookingPetInsert[] = petIds.map((pet_id) => ({
+      booking_id: booking.id,
+      pet_id,
+      feeding_notes: petCareByPetId?.[pet_id]?.feeding_notes ?? null,
+      medication_notes: petCareByPetId?.[pet_id]?.medication_notes ?? null,
+      special_instructions: petCareByPetId?.[pet_id]?.special_instructions ?? null,
+    }));
+
+    const { error: petsError } = await supabase
+      .from("booking_pets")
+      .insert(bookingPets);
+
+    if (petsError) {
+      await supabase.from("bookings").delete().eq("id", booking.id);
+      throw petsError;
+    }
+  }
+
+  return booking as Booking;
+}
+
 export function useCreateBooking() {
   const queryClient = useQueryClient();
 
@@ -501,36 +568,11 @@ export function useCreateBooking() {
         ...withoutDogSizeColumn(bookingData),
         booking_type: bookingData.booking_type ?? "boarding",
       };
-      const { data: booking, error: bookingError } = await supabase
-        .from("bookings")
-        .insert(payload)
-        .select()
-        .single();
-
-      if (bookingError) {
-        throw bookingError;
-      }
-
-      if (pet_ids.length > 0) {
-        const bookingPets: BookingPetInsert[] = pet_ids.map((pet_id) => ({
-          booking_id: booking.id,
-          pet_id,
-          feeding_notes: pet_care_by_pet_id?.[pet_id]?.feeding_notes ?? null,
-          medication_notes: pet_care_by_pet_id?.[pet_id]?.medication_notes ?? null,
-          special_instructions: pet_care_by_pet_id?.[pet_id]?.special_instructions ?? null,
-        }));
-
-        const { error: petsError } = await supabase
-          .from("booking_pets")
-          .insert(bookingPets);
-
-        if (petsError) {
-          await supabase.from("bookings").delete().eq("id", booking.id);
-          throw petsError;
-        }
-      }
-
-      return booking as Booking;
+      const petKey = [...pet_ids].sort().join(",");
+      return reuseRecentCall(
+        `booking:${payload.owner_id}:${payload.check_in_date}:${payload.check_out_date}:${payload.room_id ?? ""}:${payload.boarding_type ?? ""}:${petKey}`,
+        () => insertBookingOrReuse(payload, pet_ids, pet_care_by_pet_id),
+      );
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["bookings"] });

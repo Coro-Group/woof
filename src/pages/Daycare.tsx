@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { addDays, format, parseISO } from "date-fns";
 import TopBar from "@/components/dashboard/TopBar";
 import { ownerDisplayName, createServiceInvoice } from "@/lib/bookingUtils";
+import { isReusedCreate } from "@/lib/recentCreate";
 import { buildDaycareTags, tagToneClass } from "@/lib/operationsTags";
 import {
   TRANSPORT_PRICING_KEYS,
@@ -644,6 +645,7 @@ function PlannerTab() {
     dog_size: DEFAULT_DOG_SIZE as DogSizeFormValue,
   });
   const [isSubmittingCheckIn, setIsSubmittingCheckIn] = useState(false);
+  const checkInLock = useRef(false);
 
   useEffect(() => {
     setOwnerId(ownerIdParam);
@@ -859,6 +861,11 @@ function PlannerTab() {
   };
 
   const handleCheckInSelected = async () => {
+    if (checkInLock.current) return;
+    checkInLock.current = true;
+    setIsSubmittingCheckIn(true);
+    const startedAt = Date.now();
+    try {
     if (!ownerId) {
       toast.error("Select a client first");
       return;
@@ -888,7 +895,6 @@ function PlannerTab() {
       return;
     }
 
-    setIsSubmittingCheckIn(true);
     const failures: string[] = [];
     let successCount = 0;
     const sessionsCreated: Record<string, string> = {};
@@ -937,6 +943,11 @@ function PlannerTab() {
           remark: checkInDraft.remark || null,
           dog_size: checkInDraft.dog_size,
         });
+
+        if (isReusedCreate(session.created_at, startedAt)) {
+          successCount += 1;
+          continue;
+        }
 
         sessionsCreated[petId] = session.id;
         sessionNotes[petId] = session.notes ?? null;
@@ -1199,8 +1210,6 @@ function PlannerTab() {
       }
     }
 
-    setIsSubmittingCheckIn(false);
-
     if (successCount > 0) {
       toast.success(`Checked in ${successCount} dog${successCount !== 1 ? "s" : ""}`);
       if (expiredPackageUsed.length > 0) {
@@ -1223,6 +1232,10 @@ function PlannerTab() {
 
     if (failures.length > 0) {
       toast.error(`Some check-ins failed: ${failures.join(" | ")}`);
+    }
+    } finally {
+      checkInLock.current = false;
+      setIsSubmittingCheckIn(false);
     }
   };
 

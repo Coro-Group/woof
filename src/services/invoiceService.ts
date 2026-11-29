@@ -6,6 +6,7 @@ import { roundAed } from "@/lib/money";
 import { loadInvoiceWalletBalanceDue } from "@/lib/invoiceWalletBalance";
 import { invoiceAmountDue } from "@/lib/vatConfig";
 import { type PaymentMethod } from "@/lib/paymentMethod";
+import { recentCreateCutoffIso, reuseRecentCall } from "@/lib/recentCreate";
 import {
   orphanWalletDeductions,
   syntheticWalletPaymentsFromDeductions,
@@ -136,6 +137,8 @@ export interface RecordPaymentResult {
   openingBalance?: number;
   closingBalance?: number;
   walletTransactionId?: string | null;
+  /** True when an identical payment from the last 30 seconds was returned. */
+  reused?: boolean;
 }
 
 /**
@@ -167,8 +170,33 @@ export async function recordPayment(
         error: err instanceof Error ? err.message : "Could not load invoice.",
       };
     }
-    if (!(amount > 0)) {
-      return { success: false, error: "This invoice has no outstanding balance." };
+  if (!(amount > 0)) {
+    return { success: false, error: "This invoice has no outstanding balance." };
+  }
+  }
+
+  const writePayment = async (): Promise<RecordPaymentResult> => {
+  if (!params.confirmDuplicate) {
+    const { data: recent, error: recentErr } = await supabase
+      .from("invoice_payments")
+      .select("id, opening_balance, closing_balance, wallet_transaction_id")
+      .eq("invoice_id", params.invoiceId)
+      .eq("amount", amount)
+      .eq("payment_method", params.method)
+      .gte("created_at", recentCreateCutoffIso())
+      .order("created_at", { ascending: false })
+      .limit(1);
+    if (recentErr) return { success: false, error: recentErr.message };
+    const prior = recent?.[0];
+    if (prior) {
+      return {
+        success: true,
+        reused: true,
+        paymentId: prior.id,
+        openingBalance: prior.opening_balance,
+        closingBalance: prior.closing_balance,
+        walletTransactionId: prior.wallet_transaction_id,
+      };
     }
   }
 
@@ -250,6 +278,13 @@ export async function recordPayment(
     closingBalance,
     walletTransactionId,
   };
+  };
+
+  if (params.confirmDuplicate) return writePayment();
+  return reuseRecentCall(
+    `payment:${params.invoiceId}:${amount}:${params.method}`,
+    writePayment,
+  );
 }
 
 // applyWalletThenExternal removed — use PaymentSplitDialog for wallet-first

@@ -6,6 +6,7 @@ import {
   GROOMING_DAY_START_TIME,
 } from "@/lib/groomingScheduleUtils";
 import type { GroomingLinkedBookingInfo } from "@/lib/groomingBoardUi";
+import { normalizeClockTime, recentCreateCutoffIso, reuseRecentCall } from "@/lib/recentCreate";
 
 type GroomingRow = Database["public"]["Tables"]["grooming_appointments"]["Row"];
 type GroomingInsert = Database["public"]["Tables"]["grooming_appointments"]["Insert"];
@@ -338,8 +339,25 @@ export function useScheduleGroomingAppt() {
         const { error } = await supabase.from("grooming_appointments").update(payload).eq("id", id);
         if (error) throw error;
       } else {
-        const { error } = await supabase.from("grooming_appointments").insert(payload);
-        if (error) throw error;
+        const time = normalizeClockTime(row.appointment_time);
+        const key = ["grooming", row.pet_id, row.appointment_date, time, row.service].join("|");
+        await reuseRecentCall(key, async () => {
+          const { data: recent, error: recentErr } = await supabase
+            .from("grooming_appointments")
+            .select("id, appointment_time")
+            .eq("pet_id", row.pet_id)
+            .eq("appointment_date", row.appointment_date)
+            .eq("service", row.service)
+            .gte("created_at", recentCreateCutoffIso())
+            .order("created_at", { ascending: false })
+            .limit(5);
+          if (recentErr) throw recentErr;
+          if ((recent ?? []).some((existing) => normalizeClockTime(existing.appointment_time) === time)) {
+            return;
+          }
+          const { error } = await supabase.from("grooming_appointments").insert(payload);
+          if (error) throw error;
+        });
       }
     },
     onSuccess: (_data, vars) => {

@@ -3,13 +3,17 @@
 //   GET  ?status=1  → { enabled, configured, hub }
 //   POST { op: "quote", petId, date, direction, startMin, location? }
 //   POST { op: "sync" }  admin / management. Sends today + 56 days.
+//   POST { op: "crew", date }  read only, any active staff: which van, driver and handler
+//        (with phones) each Woof dog is drafted onto that day on AE — the Schedule's
+//        per-dog check, as AE's own Schedule shows on hover. { available: false } while
+//        the hub is off or AE does not know the op yet.
 //
 // Refused unless TRANSPORT_HUB_ENABLED is exactly "true" and the AE URL and secret are set.
 
 export const config = { maxDuration: 300 };
 
 import { createClient } from "@supabase/supabase-js";
-import { HUB_PREFIX, SYNC_DAYS, addDays, aeKickAuthorized, buildHubSync, hubConfigured, hubEnabled, hubPost } from "./_lib/transportHub.js";
+import { HUB_PREFIX, SYNC_DAYS, addDays, aeKickAuthorized, buildHubSync, crewFromHub, hubConfigured, hubEnabled, hubPost } from "./_lib/transportHub.js";
 
 function json(res, status, body) {
   res.status(status).setHeader("Content-Type", "application/json");
@@ -25,6 +29,20 @@ class HttpError extends Error {
 }
 
 const dubaiToday = () => new Date(Date.now() + 4 * 3600 * 1000).toISOString().slice(0, 10);
+
+/** Which van, driver and handler each dog is drafted onto on AE (op "crew"), for the Schedule. */
+async function crew(body) {
+  const date = String(body?.date ?? "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(422, "date must be YYYY-MM-DD");
+  const off = { date, available: false, drafted: { pickup: false, dropoff: false }, stops: [] };
+  if (!hubEnabled() || !hubConfigured()) return off;
+  try {
+    return { date, ...crewFromHub(await hubPost({ op: "crew", date })) };
+  } catch (err) {
+    if (err.status === 400 || err.status === 503) return off;
+    throw err;
+  }
+}
 
 async function caller(req) {
   const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
@@ -329,6 +347,7 @@ export default async function handler(req, res) {
     if (body.op === "auto") return json(res, 200, await autoSync(body.token));
     if (body.op === "kick") return json(res, 200, await aeKick(req));
     const { db, staff } = await caller(req);
+    if (body.op === "crew") return json(res, 200, await crew(body));
     requireSwitchedOn();
     if (body.op === "quote") return json(res, 200, await quote(db, body));
     if (body.op === "sync") {

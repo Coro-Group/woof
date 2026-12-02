@@ -67,6 +67,13 @@ export function CrewCheck({ petName, stops }: { petName: string; stops: HubCrewS
           aria-label={`${petName}'s van and driver`}
           onMouseEnter={hold}
           onMouseLeave={release}
+          // A click or tap always opens it: the hover (a tap fires one too) has already
+          // opened it, so Radix's own toggle would shut it again at once. Clicking away
+          // or Escape still closes it.
+          onClick={(e) => {
+            e.preventDefault();
+            hold();
+          }}
           data-testid="transport-stop-crew"
         >
           <CheckCircle2 className={`h-3.5 w-3.5 ${TONE.good.text}`} />

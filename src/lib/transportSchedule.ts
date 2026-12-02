@@ -7,9 +7,9 @@
  * the most deliberate source: a request beats a regular beats boarding beats daycare.
  *
  * Runs that are not happening stay, crossed out, as AE's schedule keeps them: the SQL
- * marks paused / boarding / at-the-vet regulars and cancelled vet legs as `struck`, and
- * here an approved cancel-day ("skip") or a move ("moved") strikes the regular or
- * one-off it covers. A run with any live source shows live; a run with only struck
+ * marks paused / boarding / at-the-vet regulars, cancelled vet legs and one-offs that an
+ * approved cancel-day or move came after as `struck`, and here a cancel-day ("skip") or
+ * a move ("moved") strikes the regular it covers. A run with any live source shows live; a run with only struck
  * sources shows struck. The Desk board drops struck stops; the Schedule and its
  * print show them with a badge.
  */
@@ -128,9 +128,11 @@ export function mergeDemand(rows: DemandRow[]): ScheduleStop[] {
     if (!(row.source in PRIORITY)) continue;
     const key = keyOf(row);
     let struck = row.struck ?? null;
-    // A cancelled day or a move strikes the regular or one-off it covers — never the
-    // move's own new run, and never boarding or daycare (changed on their bookings).
-    if (!struck && (row.source === "regular" || (row.source === "request" && row.kind !== "change"))) {
+    // A cancelled day or a move strikes the regular it covers. One-offs are struck in the
+    // SQL, and only those booked before the cancel / move was approved: a one-off booked
+    // after it replaces the cancelled run. The hub sync reads the SQL's rows, so it sees
+    // the same strike (2 Dec 2026). Never boarding or daycare (changed on their bookings).
+    if (!struck && row.source === "regular") {
       if (skipped.has(key) || (row.source === "regular" && row.purpose === "transfer" && skippedHome.has(homeKey(row)))) struck = "Cancelled";
       else if (moved.has(key)) struck = `Moved to ${moved.get(key)!.moved_date ?? "another day"}`;
     }

@@ -224,6 +224,15 @@ describe("dogs waiting on a request (23 Nov 2026)", () => {
 });
 
 describe("clientHome — the AE Master box's address and note", () => {
+  it("sends what the dog looks like, for its Voltlines driver note", async () => {
+    const { clientHome } = await import("../../api/_lib/transportHub.js");
+    expect(clientHome({ breed: " Cavapoo ", colour: "BROWN", gender: "male", size: "medium", owner: null })).toEqual({
+      pet: { breed: "Cavapoo", colour: "BROWN", gender: "male", size: "medium" },
+    });
+    expect(clientHome({ breed: "Saluki", size_category: "L", owner: null }).pet).toEqual({ breed: "Saluki", colour: null, gender: null, size: "L" });
+    expect(clientHome({ breed: " ", owner: null })).toEqual({});
+  });
+
   it("sends the owner's address and transport notes, then the dog's driver note", async () => {
     const { clientHome } = await import("../../api/_lib/transportHub.js");
     expect(

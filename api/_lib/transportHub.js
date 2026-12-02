@@ -108,6 +108,9 @@ export function clientHome(pet) {
   const note = [text(pet?.owner?.transport_notes), text(pet?.driver_note)].filter(Boolean).join("\n");
   if (address) out.addressLine = address;
   if (note) out.transportNote = note;
+  // What the dog looks like, for its Voltlines driver note on AE (breed · colour · gender · size).
+  const looks = { breed: text(pet?.breed), colour: text(pet?.colour), gender: text(pet?.gender), size: text(pet?.size ?? pet?.size_category) };
+  if (Object.values(looks).some(Boolean)) out.pet = looks;
   return out;
 }
 

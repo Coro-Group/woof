@@ -728,6 +728,54 @@ export function useTransportHubSync() {
   });
 }
 
+export type HubCrewPerson = { name: string; phone: string | null };
+
+/** The van a dog is drafted onto on AE, and who is on it — what the Schedule shows on hover. */
+export type HubCrewStop = {
+  petId: string;
+  ref: string | null;
+  direction: "pickup" | "dropoff";
+  van: string | null;
+  trip: number;
+  status: string;
+  vehicle: string | null;
+  driver: HubCrewPerson | null;
+  handler: HubCrewPerson | null;
+};
+
+export type HubCrew = {
+  available: boolean;
+  drafted: { pickup: boolean; dropoff: boolean };
+  stops: HubCrewStop[];
+};
+
+/** `${petId}|${direction}` — how the Schedule looks a dog's van up. */
+export const crewKey = (petId: string, direction: string) => `${petId}|${direction}`;
+
+/**
+ * Which van, driver and handler each dog is drafted onto that day on AE (op "crew"), as
+ * AE's own Schedule shows (Chris, 1 Dec 2026). Keyed by crewKey; a dog with two legs one
+ * way (home run + vet) may have two vans. Unavailable while the hub is off.
+ */
+export function useTransportHubCrew(date: string) {
+  return useQuery({
+    queryKey: ["transport", "hub-crew", date],
+    enabled: !!date,
+    staleTime: 60_000,
+    refetchInterval: 2 * 60_000,
+    retry: false,
+    queryFn: async () => {
+      const crew = await hubApi<HubCrew>({ method: "POST", body: JSON.stringify({ op: "crew", date }) });
+      const byPet = new Map<string, HubCrewStop[]>();
+      for (const s of crew.stops ?? []) {
+        const key = crewKey(s.petId, s.direction);
+        byPet.set(key, [...(byPet.get(key) ?? []), s]);
+      }
+      return { ...crew, byPet };
+    },
+  });
+}
+
 
 // ── Offers and promises on a request — AE's Offer / Accept (transport_request_offer) ──
 

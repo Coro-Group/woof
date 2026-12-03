@@ -231,14 +231,34 @@ export function voltlinesAddressLine(raw) {
   return null;
 }
 
-/** "+9715XXXXXXXX" from a phone as typed, or null (Voltlines 500s on local formats). */
+/**
+ * "+9715XXXXXXXX" from a phone as typed, or null (Voltlines 500s on local formats).
+ *
+ * Only a UAE mobile passes. Anything else — a landline, a foreign number, a typo that
+ * leaves one digit too many — is dropped rather than sent: Voltlines validates this
+ * field when it makes the passenger's user account, and a number it will not take
+ * fails the whole create for a dog whose phone is beside the point.
+ */
 export function voltlinesPhone(raw) {
   let d = String(raw ?? "").split(/[\/,]/)[0].replace(/\D/g, "");
   if (!d) return null;
   if (d.startsWith("00")) d = d.slice(2);
   if (d.length === 10 && d.startsWith("05")) d = `971${d.slice(1)}`;
   if (d.length === 9 && d.startsWith("5")) d = `971${d}`;
-  return d.length >= 11 && d.length <= 15 ? `+${d}` : null;
+  return /^9715\d{8}$/.test(d) ? `+${d}` : null;
+}
+
+/** Voltlines' own refusal text, short enough for a toast. */
+export function voltlinesDetail(body) {
+  if (body == null) return null;
+  if (typeof body === "string") return body.slice(0, 300) || null;
+  const picked = body?.error?.details ?? body?.error?.message ?? body?.detail ?? body;
+  try {
+    const text = typeof picked === "string" ? picked : JSON.stringify(picked);
+    return text ? text.slice(0, 300) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function petWithOwner(admin, petId) {
@@ -307,6 +327,21 @@ async function create(admin, { petId, addressLine }, staff) {
       dropoffStopId: home.dropoff?.id ?? null,
     };
     steps.push({ step: "sibling", passengerId: sibling.voltlines_passenger_id, branchId });
+  } else if (clean(owner.voltlines_branch_id)) {
+    // This household is already on Voltlines from an earlier create that never got a
+    // passenger onto it (the dog's own POST failed). Voltlines refuses a second customer
+    // under the same name, so making one again 400s before anything useful happens —
+    // and each attempt leaves another orphan customer behind. Join the branch we have.
+    if (!pinUsable(owner.pin_lat, owner.pin_lng)) {
+      throw new HttpError(400, `${household} has no usable home pin — add one on the client profile first`, "no_pin");
+    }
+    branchId = clean(owner.voltlines_branch_id);
+    address = {
+      line: clean(addressLine) || clean(owner.address) || household,
+      lat: Number(owner.pin_lat),
+      lng: Number(owner.pin_lng),
+    };
+    steps.push({ step: "branch_reused", branchId });
   } else {
     if (!pinUsable(owner.pin_lat, owner.pin_lng)) {
       throw new HttpError(400, `${household} has no usable home pin — add one on the client profile first`, "no_pin");
@@ -537,6 +572,13 @@ export default async function handler(req, res) {
     if (body.op === "push_owner_home") return json(res, 200, await pushOwnerHome(admin, body, staff));
     return json(res, 400, { error: "Unknown op" });
   } catch (err) {
-    return json(res, err.status || 500, { error: err.message, code: err.code ?? null });
+    // Voltlines says why it refused; without this the toast is just a status code and a
+    // path, and every refusal has to be guessed at from the database afterwards.
+    const detail = voltlinesDetail(err.body);
+    return json(res, err.status || 500, {
+      error: detail ? `${err.message} — ${detail}` : err.message,
+      code: err.code ?? null,
+      detail: detail ?? null,
+    });
   }
 }

@@ -65,6 +65,7 @@ import {
   CompleteHourlyBillingDialog,
   type HourlyBillingSession,
 } from "@/components/daycare/CompleteHourlyBillingDialog";
+import { EditDaycareSessionDialog, type EditableDaycareSession } from "@/components/daycare/EditDaycareSessionDialog";
 import {
   composeNotesWithBillingPath,
   composeNotesWithHourlyInvoiced,
@@ -1834,6 +1835,7 @@ function DaycareOperationsTab() {
   const [anchorDate, setAnchorDate] = useState(TODAY);
   const [updatingSessionId, setUpdatingSessionId] = useState<string | null>(null);
   const [cancelSessionId, setCancelSessionId] = useState<string | null>(null);
+  const [editSession, setEditSession] = useState<EditableDaycareSession | null>(null);
   const [hourlyBillingTarget, setHourlyBillingTarget] = useState<{
     ownerId: string;
     ownerName: string;
@@ -2109,6 +2111,28 @@ function DaycareOperationsTab() {
                           testId={`daycare-view-invoice-${s.id}`}
                         />
                       )}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="w-full h-8 text-xs"
+                        data-testid={`daycare-edit-session-${s.id}`}
+                        onClick={() =>
+                          setEditSession({
+                            id: s.id,
+                            ownerId: s.owner_id,
+                            petName: s.pets?.name ?? "Pet",
+                            ownerName: owner,
+                            sessionDate: s.session_date,
+                            notes: s.notes,
+                            packageId: s.package_id,
+                            checkedInAt: s.checked_in_at,
+                            checkedOutAt: s.checked_out_at,
+                          })
+                        }
+                      >
+                        Edit session
+                      </Button>
                       {hourlyPending && (
                         <Button
                           type="button"
@@ -2159,6 +2183,17 @@ function DaycareOperationsTab() {
           await cancelCheckIn.mutateAsync({ sessionId, reason, staff });
           toast.success("Check-in cancelled");
           setCancelSessionId(null);
+        }}
+      />
+
+      <EditDaycareSessionDialog
+        session={editSession}
+        onOpenChange={(open) => {
+          if (!open) setEditSession(null);
+        }}
+        onSaved={() => {
+          queryClient.invalidateQueries({ queryKey: ["daycare_sessions"] });
+          queryClient.invalidateQueries({ queryKey: ["invoices"] });
         }}
       />
 

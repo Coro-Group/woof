@@ -27,6 +27,10 @@ import {
   CompleteHourlyBillingDialog,
   type HourlyBillingSession,
 } from "@/components/daycare/CompleteHourlyBillingDialog";
+import {
+  EditDaycareSessionDialog,
+  type EditableDaycareSession,
+} from "@/components/daycare/EditDaycareSessionDialog";
 
 type ServiceType = "daycare" | "boarding";
 type DatePreset = "day" | "today" | "tomorrow" | "next7";
@@ -41,6 +45,7 @@ interface DaycareRow {
   checkedIn: boolean;
   packageId: string | null;
   checkedInAt: string | null;
+  checkedOutAt: string | null;
   notes: string | null;
 }
 
@@ -62,6 +67,7 @@ type DaycareSessionSelectRow = {
   checked_in: boolean | null;
   package_id: string | null;
   checked_in_at: string | null;
+  checked_out_at: string | null;
   notes: string | null;
   pets: { name: string | null } | null;
   owners: { first_name: string | null; last_name: string | null } | null;
@@ -95,6 +101,7 @@ export default function ServiceCheckinsPage() {
   const [loading, setLoading] = useState(true);
   const [daycareRows, setDaycareRows] = useState<DaycareRow[]>([]);
   const [boardingRows, setBoardingRows] = useState<BoardingRow[]>([]);
+  const [editSession, setEditSession] = useState<EditableDaycareSession | null>(null);
   const [hourlyBillingTarget, setHourlyBillingTarget] = useState<{
     ownerId: string;
     ownerName: string;
@@ -109,7 +116,7 @@ export default function ServiceCheckinsPage() {
         const { data, error } = await supabase
           .from("daycare_sessions")
           .select(
-            "id, owner_id, pet_id, session_date, checked_in, package_id, checked_in_at, notes, pets(name), owners(first_name, last_name)",
+            "id, owner_id, pet_id, session_date, checked_in, package_id, checked_in_at, checked_out_at, notes, pets(name), owners(first_name, last_name)",
           )
           .gte("session_date", date)
           .lte("session_date", endDate)
@@ -126,6 +133,7 @@ export default function ServiceCheckinsPage() {
             checkedIn: Boolean(row.checked_in),
             packageId: row.package_id ?? null,
             checkedInAt: row.checked_in_at,
+            checkedOutAt: row.checked_out_at,
             notes: row.notes,
           }));
           setDaycareRows(mapped);
@@ -400,6 +408,28 @@ export default function ServiceCheckinsPage() {
                               testId={`service-checkins-view-invoice-${row.id}`}
                             />
                           )}
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="w-full h-8 text-xs"
+                            data-testid={`service-checkins-edit-session-${row.id}`}
+                            onClick={() =>
+                              setEditSession({
+                                id: row.id,
+                                ownerId: row.ownerId,
+                                petName: row.petName,
+                                ownerName: row.ownerName,
+                                sessionDate: row.sessionDate,
+                                notes: row.notes,
+                                packageId: row.packageId,
+                                checkedInAt: row.checkedInAt,
+                                checkedOutAt: row.checkedOutAt,
+                              })
+                            }
+                          >
+                            Edit session
+                          </Button>
                           {hourlyPending && (
                             <Button
                               type="button"
@@ -457,6 +487,17 @@ export default function ServiceCheckinsPage() {
         </Card>
       </main>
 
+      <EditDaycareSessionDialog
+        session={editSession}
+        onOpenChange={(open) => {
+          if (!open) setEditSession(null);
+        }}
+        onSaved={() => {
+          queryClient.invalidateQueries({ queryKey: ["daycare_sessions"] });
+          queryClient.invalidateQueries({ queryKey: ["invoices"] });
+        }}
+      />
+
       <CompleteHourlyBillingDialog
         open={Boolean(hourlyBillingTarget) && hourlyBillingSessions.length > 0}
         onOpenChange={(open) => {
@@ -475,7 +516,7 @@ export default function ServiceCheckinsPage() {
             const { data } = await supabase
               .from("daycare_sessions")
               .select(
-                "id, owner_id, pet_id, session_date, checked_in, package_id, checked_in_at, notes, pets(name), owners(first_name, last_name)",
+                "id, owner_id, pet_id, session_date, checked_in, package_id, checked_in_at, checked_out_at, notes, pets(name), owners(first_name, last_name)",
               )
               .gte("session_date", date)
               .lte("session_date", endDate)
@@ -492,6 +533,7 @@ export default function ServiceCheckinsPage() {
                   checkedIn: Boolean(row.checked_in),
                   packageId: row.package_id ?? null,
                   checkedInAt: row.checked_in_at,
+                  checkedOutAt: row.checked_out_at,
                   notes: row.notes,
                 })),
               );

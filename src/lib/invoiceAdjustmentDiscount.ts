@@ -55,10 +55,15 @@ export function describeApprovedDiscountLines(
       const amount = Math.round((Math.abs(Number(row.adjusted_amount) || 0) + Number.EPSILON) * 100) / 100;
       const pct = percentInDiscountText(row.reason) ?? percentInDiscountText(row.approved_by);
       const approver = row.approved_by?.trim() || "staff";
+      const reason = (row.reason ?? "").trim();
+      const isEpc = /\bepc\b/i.test(reason);
       const pctLabel = pct == null ? "" : ` ${formatDiscountPercent(pct)}%`;
+      const baseLabel = isEpc
+        ? (reason && /\d+(?:\.\d+)?\s*%/.test(reason) ? reason : `EPC discount${pctLabel || " 15%"}`)
+        : `Discount${pctLabel}`;
       return {
         key: row.id ?? `discount-${index}`,
-        label: `Discount${pctLabel} — approved by ${approver}`,
+        label: `${baseLabel} — approved by ${approver}`,
         amount,
       };
     })

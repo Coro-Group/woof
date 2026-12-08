@@ -24,6 +24,12 @@ import {
   resolveAdjustmentDiscountAmount,
 } from "@/lib/invoiceAdjustmentDiscount";
 import {
+  EPC_DISCOUNT_PCT,
+  epcDiscountReason,
+  isEpcDiscountReason,
+  resolveEpcAdjustment,
+} from "@/lib/epcDiscount";
+import {
   netFromGrossInclusive,
   vatAmountFromGrossInclusive,
   vatLineLabel,
@@ -56,12 +62,36 @@ type AdjustmentDraft = {
 };
 
 function resolvedAdjustmentAmount(adjustment: AdjustmentDraft, subtotal: number): number {
+  if (isEpcDiscountReason(adjustment.reason)) {
+    return resolveEpcAdjustment({
+      reason: adjustment.reason,
+      mode: adjustment.discountMode,
+      enteredValue: adjustment.amount,
+      subtotal,
+    }).amountAed;
+  }
   return resolveAdjustmentDiscountAmount(
     isPercentDiscountAdjustmentType(adjustment.adjustment_type)
       ? adjustment.discountMode
       : "flat",
     adjustment.amount,
     subtotal,
+  );
+}
+
+function resolvedAdjustmentReason(adjustment: AdjustmentDraft, subtotal: number): string {
+  if (isEpcDiscountReason(adjustment.reason)) {
+    return resolveEpcAdjustment({
+      reason: adjustment.reason,
+      mode: adjustment.discountMode,
+      enteredValue: adjustment.amount,
+      subtotal,
+    }).reason;
+  }
+  return discountReasonWithMode(
+    adjustment.reason,
+    isPercentDiscountAdjustmentType(adjustment.adjustment_type) ? adjustment.discountMode : "flat",
+    adjustment.amount,
   );
 }
 
@@ -289,11 +319,7 @@ export default function CreateInvoicePage() {
           adjustment_type: a.adjustment_type,
           original_amount: subtotal,
           adjusted_amount: resolvedAdjustmentAmount(a, subtotal),
-          reason: discountReasonWithMode(
-            a.reason,
-            isPercentDiscountAdjustmentType(a.adjustment_type) ? a.discountMode : "flat",
-            a.amount,
-          ),
+          reason: resolvedAdjustmentReason(a, subtotal),
           approved_by: a.approved_by,
         }));
         const { error: adjErr } = await supabase.from("billing_adjustments").insert(adjRows);
@@ -549,6 +575,22 @@ export default function CreateInvoicePage() {
                       setAdjustments((prev) =>
                         prev.map((x) =>
                           x.id === a.id ? { ...x, amount: Number(raw) || 0 } : x,
+                        ),
+                      )
+                    }
+                    epcSelected={isEpcDiscountReason(a.reason)}
+                    onApplyEpc={() =>
+                      setAdjustments((prev) =>
+                        prev.map((x) =>
+                          x.id === a.id
+                            ? {
+                                ...x,
+                                adjustment_type: "discount_override",
+                                discountMode: "percent",
+                                amount: EPC_DISCOUNT_PCT,
+                                reason: epcDiscountReason(),
+                              }
+                            : x,
                         ),
                       )
                     }

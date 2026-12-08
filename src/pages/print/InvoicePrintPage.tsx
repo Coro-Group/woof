@@ -11,6 +11,7 @@ import {
   invoiceResolvedAmounts,
   vatLineLabel,
 } from "@/lib/vatConfig";
+import { epcDiscountReason, isEpcDiscountReason } from "@/lib/epcDiscount";
 
 type InvoiceRow = {
   id: string;
@@ -357,7 +358,12 @@ export default function InvoicePrintPage() {
               </div>
               {discount > 0 ? (
                 <div className="flex justify-between">
-                  <span>Discount</span>
+                  <span>
+                    {adjustments.some((a) => isEpcDiscountReason(a.reason))
+                      ? (adjustments.find((a) => isEpcDiscountReason(a.reason))?.reason?.trim()
+                          || epcDiscountReason())
+                      : "Discount"}
+                  </span>
                   <span>- AED {discount.toFixed(2)}</span>
                 </div>
               ) : null}

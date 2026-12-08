@@ -108,6 +108,9 @@ export function clientHome(pet) {
   const note = [text(pet?.owner?.transport_notes), text(pet?.driver_note)].filter(Boolean).join("\n");
   if (address) out.addressLine = address;
   if (note) out.transportNote = note;
+  // What the dog looks like, for its Voltlines driver note on AE (breed · colour · gender · size).
+  const looks = { breed: text(pet?.breed), colour: text(pet?.colour), gender: text(pet?.gender), size: text(pet?.size ?? pet?.size_category) };
+  if (Object.values(looks).some(Boolean)) out.pet = looks;
   return out;
 }
 
@@ -272,4 +275,37 @@ export function buildHubSync({ from, to, regulars, days, pets, openPets = [], al
   });
 
   return { body: { op: "sync", from, to, clients, rules, requests }, notSent };
+}
+
+/**
+ * AE's op "crew" answer → the Schedule's per-dog check (Chris, 1 Dec 2026): which van,
+ * driver and handler each of our dogs is drafted onto that day, as AE's own Schedule shows
+ * on hover. AE names dogs by client ref ("woof:pet:<id>"); refs that are not one of ours
+ * are dropped. `drafted` per direction: once true, a dog travelling that way with no stop
+ * here is one the Desk's draft left out.
+ */
+export function crewFromHub(answer, prefix = HUB_PREFIX) {
+  const petRef = `${prefix}pet:`;
+  const crewPerson = (p) => (p && typeof p.name === "string" ? { name: p.name, phone: typeof p.phone === "string" && p.phone.trim() ? p.phone.trim() : null } : null);
+  const stops = [];
+  for (const s of Array.isArray(answer?.stops) ? answer.stops : []) {
+    if (typeof s?.clientRef !== "string" || !s.clientRef.startsWith(petRef)) continue;
+    if (s.direction !== "pickup" && s.direction !== "dropoff") continue;
+    stops.push({
+      petId: s.clientRef.slice(petRef.length),
+      ref: typeof s.ref === "string" ? s.ref : null,
+      direction: s.direction,
+      van: s.van ?? null,
+      trip: Number.isInteger(s.trip) ? s.trip : 1,
+      status: typeof s.status === "string" ? s.status : "draft",
+      vehicle: s.vehicle ?? null,
+      driver: crewPerson(s.driver),
+      handler: crewPerson(s.handler),
+    });
+  }
+  return {
+    available: true,
+    drafted: { pickup: !!answer?.drafted?.pickup, dropoff: !!answer?.drafted?.dropoff },
+    stops,
+  };
 }

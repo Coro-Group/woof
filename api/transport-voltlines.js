@@ -10,11 +10,14 @@
 //   POST { op: "create", petId, addressLine? }        creates the household + passenger
 //   POST { op: "push_home", petIds }                  admin / management
 //   POST { op: "push_owner_home", ownerId }           after the profile saves a pin/address
+//   Both go through AE (hub op set_home) when the hub is on, so the vans' planned stops
+//   move with the home; a passenger AE holds for Petzania / AE is left alone (pushHomes).
 //
 // Every write refuses unless VOLTLINES_WRITE_ENABLED is exactly "true": the Voltlines
 // account is MSH dispatch's, so it is switched on only once they agree.
 
-export const config = { maxDuration: 30 };
+// A home moved through AE (op set_home) also moves the planned vans: ~20 s a household.
+export const config = { maxDuration: 120 };
 
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -27,6 +30,7 @@ import {
   voltlinesWritesEnabled,
 } from "./_lib/voltlines.js";
 import { inServiceArea } from "./_lib/serviceArea.js";
+import { HUB_PREFIX, hubConfigured, hubEnabled, hubPost } from "./_lib/transportHub.js";
 
 function json(res, status, body) {
   res.status(status).setHeader("Content-Type", "application/json");
@@ -231,14 +235,34 @@ export function voltlinesAddressLine(raw) {
   return null;
 }
 
-/** "+9715XXXXXXXX" from a phone as typed, or null (Voltlines 500s on local formats). */
+/**
+ * "+9715XXXXXXXX" from a phone as typed, or null (Voltlines 500s on local formats).
+ *
+ * Only a UAE mobile passes. Anything else — a landline, a foreign number, a typo that
+ * leaves one digit too many — is dropped rather than sent: Voltlines validates this
+ * field when it makes the passenger's user account, and a number it will not take
+ * fails the whole create for a dog whose phone is beside the point.
+ */
 export function voltlinesPhone(raw) {
   let d = String(raw ?? "").split(/[\/,]/)[0].replace(/\D/g, "");
   if (!d) return null;
   if (d.startsWith("00")) d = d.slice(2);
   if (d.length === 10 && d.startsWith("05")) d = `971${d.slice(1)}`;
   if (d.length === 9 && d.startsWith("5")) d = `971${d}`;
-  return d.length >= 11 && d.length <= 15 ? `+${d}` : null;
+  return /^9715\d{8}$/.test(d) ? `+${d}` : null;
+}
+
+/** Voltlines' own refusal text, short enough for a toast. */
+export function voltlinesDetail(body) {
+  if (body == null) return null;
+  if (typeof body === "string") return body.slice(0, 300) || null;
+  const picked = body?.error?.details ?? body?.error?.message ?? body?.detail ?? body;
+  try {
+    const text = typeof picked === "string" ? picked : JSON.stringify(picked);
+    return text ? text.slice(0, 300) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function petWithOwner(admin, petId) {
@@ -307,6 +331,21 @@ async function create(admin, { petId, addressLine }, staff) {
       dropoffStopId: home.dropoff?.id ?? null,
     };
     steps.push({ step: "sibling", passengerId: sibling.voltlines_passenger_id, branchId });
+  } else if (clean(owner.voltlines_branch_id)) {
+    // This household is already on Voltlines from an earlier create that never got a
+    // passenger onto it (the dog's own POST failed). Voltlines refuses a second customer
+    // under the same name, so making one again 400s before anything useful happens —
+    // and each attempt leaves another orphan customer behind. Join the branch we have.
+    if (!pinUsable(owner.pin_lat, owner.pin_lng)) {
+      throw new HttpError(400, `${household} has no usable home pin — add one on the client profile first`, "no_pin");
+    }
+    branchId = clean(owner.voltlines_branch_id);
+    address = {
+      line: clean(addressLine) || clean(owner.address) || household,
+      lat: Number(owner.pin_lat),
+      lng: Number(owner.pin_lng),
+    };
+    steps.push({ step: "branch_reused", branchId });
   } else {
     if (!pinUsable(owner.pin_lat, owner.pin_lng)) {
       throw new HttpError(400, `${household} has no usable home pin — add one on the client profile first`, "no_pin");
@@ -373,13 +412,11 @@ async function create(admin, { petId, addressLine }, staff) {
 }
 
 /**
- * AE's setHouseholdPin, one dog: PATCH the passenger's home (confirm: true) with Woof's
- * pin and, when the profile line reads as an address, that line. Then the household
- * branch address, once per call. A route already running keeps its snapshot.
- * Throws when this dog cannot be moved; the callers decide what that means.
+ * One dog's home, read and logged before anything moves: the Woof pin and line,
+ * and the passenger's Voltlines home and household branch as they are now (the log's
+ * "before"). Throws when this dog cannot be moved.
  */
-async function pushOneHome(admin, petId, staff, branchesDone) {
-  let logId = null;
+async function prepareHome(admin, petId, staff) {
   const pet = await petWithOwner(admin, petId);
   const owner = pet.owners ?? {};
   if (!pet.voltlines_passenger_id) throw new Error("not linked to a Voltlines passenger");
@@ -387,7 +424,8 @@ async function pushOneHome(admin, petId, staff, branchesDone) {
   const line = voltlinesAddressLine(owner.address);
   const lat = Number(owner.pin_lat);
   const lng = Number(owner.pin_lng);
-  const p = await voltlinesGet(`v3/passenger/${encodeURIComponent(pet.voltlines_passenger_id)}/`, { retry: false });
+  const passengerId = String(pet.voltlines_passenger_id);
+  const p = await voltlinesGet(`v3/passenger/${encodeURIComponent(passengerId)}/`, { retry: false });
   const home = homeAddressOf(p);
   if (!home?.id) throw new Error("has no home address on Voltlines to move");
   const branchAddress = p?.branch?.address ?? null;
@@ -396,7 +434,7 @@ async function pushOneHome(admin, petId, staff, branchesDone) {
     .insert({
       pet_id: pet.id,
       owner_id: pet.owner_id,
-      passenger_id: String(pet.voltlines_passenger_id),
+      passenger_id: passengerId,
       address_id: String(home.id),
       before_line: home.address_line ?? null,
       before_lat: home.coordinate?.latitude ?? null,
@@ -412,9 +450,31 @@ async function pushOneHome(admin, petId, staff, branchesDone) {
     })
     .select("id")
     .maybeSingle();
-  logId = log?.id ?? null;
+  return { pet, passengerId, line, lat, lng, home, branchAddress, logId: log?.id ?? null, ref: `${HUB_PREFIX}pet:${pet.id}` };
+}
+
+async function finishLog(admin, prep, status, note) {
+  if (prep.logId) await admin.from("voltlines_address_push_log").update({ status, error: note ?? null }).eq("id", prep.logId);
+}
+
+async function refreshDirectory(admin, prep) {
+  await admin
+    .from("voltlines_passenger_directory")
+    .update({ address_line: prep.line ?? prep.home.address_line ?? null, lat: prep.lat, lng: prep.lng, fetched_at: new Date().toISOString() })
+    .eq("passenger_id", prep.passengerId);
+}
+
+/**
+ * AE's setHouseholdPin without AE: PATCH the passenger's home (confirm: true) with the
+ * Woof pin and, when the profile line reads as an address, that line. Then the
+ * household branch address, once per call. Moves Voltlines only — the stops AE already
+ * planned keep the old door. Used when AE has no row for the dog (nothing planned) or
+ * the hub is off / unreachable.
+ */
+async function patchDirect(admin, prep, branchesDone, vanNote = null) {
+  const { pet, passengerId, line, lat, lng, home, branchAddress } = prep;
   try {
-    await voltlinesPatch(`v3/passenger/${encodeURIComponent(pet.voltlines_passenger_id)}/addresses/${home.id}/`, {
+    await voltlinesPatch(`v3/passenger/${encodeURIComponent(passengerId)}/addresses/${home.id}/`, {
       coordinate: { latitude: lat, longitude: lng },
       ...(line ? { address_line: line } : {}),
       confirm: true,
@@ -434,34 +494,108 @@ async function pushOneHome(admin, petId, staff, branchesDone) {
         }
       }
     }
-    if (logId) await admin.from("voltlines_address_push_log").update({ status: "done", error: branchNote }).eq("id", logId);
-    await admin
-      .from("voltlines_passenger_directory")
-      .update({ address_line: line ?? home.address_line ?? null, lat, lng, fetched_at: new Date().toISOString() })
-      .eq("passenger_id", String(pet.voltlines_passenger_id));
-    return { petId, pet: pet.name, passengerId: String(pet.voltlines_passenger_id), ok: true, note: branchNote };
+    const note = [branchNote, vanNote].filter(Boolean).join("; ") || null;
+    await finishLog(admin, prep, "done", note);
+    await refreshDirectory(admin, prep);
+    return { petId: pet.id, pet: pet.name, passengerId, ok: true, note };
   } catch (e) {
-    if (logId) await admin.from("voltlines_address_push_log").update({ status: "failed", error: e.message }).eq("id", logId);
+    await finishLog(admin, prep, "failed", e.message);
     throw e;
   }
 }
 
-/** Picked dogs, admin or management only. One dog failing never stops the rest. */
+/** AE's answer for the vans, as a line staff can read. Pure. */
+export function vanSummary(vans) {
+  const parts = [];
+  const bases = (vans ?? []).reduce((n, v) => n + (v.basesMoved ?? 0), 0);
+  if (bases) parts.push(`${bases} weekly stop${bases === 1 ? "" : "s"} moved`);
+  const drafts = (vans ?? []).flatMap((v) => v.drafts ?? []);
+  const count = (outcomes) => drafts.filter((d) => outcomes.includes(d.outcome)).length;
+  const moved = count(["draft_moved", "van_republished"]);
+  if (moved) parts.push(`${moved} planned van${moved === 1 ? "" : "s"} moved`);
+  const notice = count(["inform_driver"]);
+  if (notice) parts.push(`${notice} van${notice === 1 ? " is" : "s are"} already on the road — dispatch will tell the driver`);
+  const failed = drafts.filter((d) => ["failed", "republish_failed"].includes(d.outcome)).length;
+  if (failed) parts.push(`${failed} van${failed === 1 ? "" : "s"} could not be updated — tell dispatch`);
+  return parts.join(", ");
+}
+
+/**
+ * Move these dogs' homes to the Woof profile (Chris, 3 Dec 2026). Through AE when the
+ * hub is on (op set_home): AE moves the passenger AND every stop it already planned —
+ * the weekday bases, drafted days, vans published but not started — as dispatch's "Save
+ * home pin" does. Before, Woof patched Voltlines only and the planned stops kept the
+ * old door (Pablo at Petzania, 2 Dec: the next morning's pickup went to the old villa, 1.5 km away).
+ *   - "shared": AE holds that passenger for Petzania or AE itself: left alone.
+ *   - "not_on_ae", the hub off, or AE unreachable / too old: Voltlines patched directly.
+ * One dog failing never stops the rest.
+ */
+async function pushHomes(admin, petIds, staff) {
+  const results = [];
+  const preps = [];
+  for (const petId of petIds) {
+    try {
+      preps.push(await prepareHome(admin, petId, staff));
+    } catch (e) {
+      results.push({ petId, ok: false, error: e.message });
+    }
+  }
+  const fromAe = new Map();
+  const vans = [];
+  let aeNote = null;
+  if (preps.length && hubEnabled() && hubConfigured()) {
+    for (let i = 0; i < preps.length; i += 8) {
+      const chunk = preps.slice(i, i + 8);
+      try {
+        const answer = await hubPost({
+          op: "set_home",
+          homes: chunk.map((p) => ({ ref: p.ref, passengerId: Number(p.passengerId), lat: p.lat, lng: p.lng, addressLine: p.line })),
+        });
+        for (const h of answer?.homes ?? []) fromAe.set(h.ref, h);
+        vans.push(...(answer?.vans ?? []));
+      } catch (e) {
+        aeNote = `the vans' planned stops were not moved (${e.message}) — ask dispatch to check them`;
+        break;
+      }
+    }
+  }
+  const branchesDone = new Set();
+  for (const prep of preps) {
+    const ae = fromAe.get(prep.ref);
+    try {
+      if (ae?.outcome === "moved") {
+        const note = vanSummary(vans.filter((v) => (v.refs ?? []).includes(prep.ref))) || null;
+        await finishLog(admin, prep, "done", note ? `AE: ${note}` : "AE: no planned stops to move");
+        await refreshDirectory(admin, prep);
+        results.push({ petId: prep.pet.id, pet: prep.pet.name, passengerId: prep.passengerId, ok: true, viaAe: true, note });
+      } else if (ae?.outcome === "shared") {
+        const why = `shared with ${ae.holder ?? "another business"} on AE — its Voltlines home was left as it is`;
+        await finishLog(admin, prep, "failed", why);
+        results.push({ petId: prep.pet.id, pet: prep.pet.name, passengerId: prep.passengerId, ok: false, skipped: true, error: `${prep.pet.name} is ${why}` });
+      } else if (ae?.outcome === "failed") {
+        await finishLog(admin, prep, "failed", `AE: ${ae.error ?? "not moved"}`);
+        results.push({ petId: prep.pet.id, pet: prep.pet.name, passengerId: prep.passengerId, ok: false, error: ae.error ?? "AE could not move it" });
+      } else {
+        // not_on_ae (nothing planned for it on AE), or no answer from AE.
+        results.push(await patchDirect(admin, prep, branchesDone, ae ? null : aeNote));
+      }
+    } catch (e) {
+      results.push({ petId: prep.pet.id, pet: prep.pet.name, ok: false, error: e.message });
+    }
+    if (!ae) await new Promise((r) => setTimeout(r, 300));
+  }
+  return results;
+}
+
+/**
+ * The bulk button on Settings / Match Voltlines: picked dogs, admin or management only.
+ */
 async function pushHome(admin, { petIds }, staff) {
   if (!["admin", "management"].includes(staff.role)) throw new HttpError(403, "Only admin or management can change Voltlines addresses");
   if (!voltlinesWritesEnabled()) throw new HttpError(503, "Voltlines writes are switched off for Woof", "writes_disabled");
   const ids = [...new Set(Array.isArray(petIds) ? petIds : [])].slice(0, 60);
   if (!ids.length) throw new HttpError(400, "Pick the dogs to send");
-  const results = [];
-  const branchesDone = new Set();
-  for (const petId of ids) {
-    try {
-      results.push(await pushOneHome(admin, petId, staff, branchesDone));
-    } catch (e) {
-      results.push({ petId, ok: false, error: e.message });
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
+  const results = await pushHomes(admin, ids, staff);
   const ok = results.filter((r) => r.ok).length;
   console.log("[voltlines] push_home", JSON.stringify({ by: staff.name, ok, failed: results.length - ok }));
   return { message: `Sent ${ok} of ${results.length} to Voltlines`, results };
@@ -470,44 +604,31 @@ async function pushHome(admin, { petIds }, staff) {
 /**
  * The client profile just saved a new address or pin. Every dog of that household
  * already on Voltlines gets the same door — moving one and not its sibling splits the
- * stop. A household with nobody linked is not an error: there is nothing to move, and
- * saying so lets the profile report "saved" without a red toast.
+ * stop. Any non-viewer staff (the handler refuses viewers, where it has them). A household with nobody
+ * linked is not an error: there is nothing to move.
  */
 async function pushOwnerHome(admin, { ownerId }, staff) {
   if (!ownerId) throw new HttpError(400, "Say which client");
-  const { data: pets, error } = await admin
-    .from("pets")
-    .select("id, name")
-    .eq("owner_id", ownerId)
-    .not("voltlines_passenger_id", "is", null);
+  const { data: pets, error } = await admin.from("pets").select("id, name").eq("owner_id", ownerId).not("voltlines_passenger_id", "is", null);
   if (error) throw new HttpError(500, error.message);
   const ids = (pets ?? []).map((p) => p.id);
   if (!ids.length) return { message: "Nobody in this household is on Voltlines", updated: [], results: [] };
   if (!voltlinesWritesEnabled()) throw new HttpError(503, "Voltlines writes are switched off for Woof", "writes_disabled");
-  const results = [];
-  const branchesDone = new Set();
-  for (const petId of ids) {
-    try {
-      results.push(await pushOneHome(admin, petId, staff, branchesDone));
-    } catch (e) {
-      results.push({ petId, ok: false, error: e.message });
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
+  const results = await pushHomes(admin, ids, staff);
   const updated = results.filter((r) => r.ok);
-  const failed = results.filter((r) => !r.ok);
-  console.log("[voltlines] push_owner_home", JSON.stringify({ ownerId, by: staff.name, ok: updated.length, failed: failed.length }));
-  if (!updated.length) {
+  const skipped = results.filter((r) => r.skipped);
+  const failed = results.filter((r) => !r.ok && !r.skipped);
+  console.log("[voltlines] push_owner_home", JSON.stringify({ ownerId, by: staff.name, ok: updated.length, skipped: skipped.length, failed: failed.length }));
+  if (!updated.length && !skipped.length) {
     throw new HttpError(502, failed.map((r) => r.error).filter(Boolean).join("; ") || "Voltlines did not take the new home");
   }
   const names = updated.map((r) => r.pet).filter(Boolean).join(", ");
-  return {
-    message: failed.length
-      ? `Voltlines home updated for ${names}. Not updated: ${failed.map((r) => r.error).join("; ")}`
-      : `Voltlines home updated for ${names}`,
-    updated,
-    results,
-  };
+  const vanNotes = [...new Set(updated.map((r) => r.note).filter(Boolean))];
+  const parts = [];
+  if (updated.length) parts.push(`Voltlines home updated for ${names}${vanNotes.length ? ` (${vanNotes.join("; ")})` : ""}`);
+  if (skipped.length) parts.push(skipped.map((r) => r.error).join("; "));
+  if (failed.length) parts.push(`Not updated: ${failed.map((r) => r.error).join("; ")}`);
+  return { message: parts.join(". "), updated, results };
 }
 
 export default async function handler(req, res) {
@@ -537,6 +658,13 @@ export default async function handler(req, res) {
     if (body.op === "push_owner_home") return json(res, 200, await pushOwnerHome(admin, body, staff));
     return json(res, 400, { error: "Unknown op" });
   } catch (err) {
-    return json(res, err.status || 500, { error: err.message, code: err.code ?? null });
+    // Voltlines says why it refused; without this the toast is just a status code and a
+    // path, and every refusal has to be guessed at from the database afterwards.
+    const detail = voltlinesDetail(err.body);
+    return json(res, err.status || 500, {
+      error: detail ? `${err.message} — ${detail}` : err.message,
+      code: err.code ?? null,
+      detail: detail ?? null,
+    });
   }
 }

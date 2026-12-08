@@ -3,11 +3,12 @@ import { Link } from "react-router-dom";
 import { format } from "date-fns";
 import { AlertTriangle, CalendarDays, ChevronLeft, ChevronRight, MapPin, Printer, StickyNote } from "lucide-react";
 import { useBranch } from "@/contexts/BranchContext";
-import { useDayNotes, useTransportDay, type BoardStop } from "@/hooks/useTransport";
+import { crewKey, useDayNotes, useTransportDay, useTransportHubCrew, type BoardStop, type HubCrewStop } from "@/hooks/useTransport";
 import { ownerDisplayName } from "@/lib/bookingUtils";
 import { safeFormatDate } from "@/lib/safeDates";
 import { dubaiToday, groupBySlot, liveStops, shiftIsoDate, type SlotGroup } from "@/lib/transportSchedule";
 import { ClientScheduleSearch } from "@/components/transport/ClientScheduleSearch";
+import { CrewCheck } from "@/components/transport/CrewCheck";
 import { SchedulePrintSheet } from "@/components/transport/SchedulePrintSheet";
 import { StatTile } from "@/components/transport/StatTile";
 import { TONE, TRANSFER_BADGE } from "@/components/transport/status";
@@ -43,6 +44,10 @@ export function ScheduleTab() {
   const scope = branchLocked ? homeBranchId : branch === "all" ? null : branch;
   const { data: all = [], isLoading, error } = useTransportDay(date, scope);
   const { data: dayNotes = new Map() } = useDayNotes(date);
+  // Which van and driver each dog is drafted onto on AE (as AE's own Schedule shows).
+  const { data: crew } = useTransportHubCrew(date);
+  const crewFor = (direction: "pickup" | "dropoff") =>
+    crew?.available && crew.drafted[direction] ? (s: BoardStop) => crew.byPet.get(crewKey(s.petId, direction)) : undefined;
   const branchLabel = (id: string) => branches.find((b) => b.id === id)?.short_name ?? null;
   const scopeLabel = scope ? `${branchLabel(scope)} only` : "All branches";
 
@@ -153,8 +158,8 @@ export function ScheduleTab() {
             <Skeleton className="h-72 w-full" />
           ) : (
             <div className="grid gap-6 lg:grid-cols-2" data-testid="transport-schedule">
-              <DirectionColumn title="Pickup" groups={pickup} date={date} showBranch={!scope} noteFor={noteFor} />
-              <DirectionColumn title="Dropoff" groups={dropoff} date={date} showBranch={!scope} noteFor={noteFor} />
+              <DirectionColumn title="Pickup" groups={pickup} date={date} showBranch={!scope} noteFor={noteFor} crewFor={crewFor("pickup")} />
+              <DirectionColumn title="Dropoff" groups={dropoff} date={date} showBranch={!scope} noteFor={noteFor} crewFor={crewFor("dropoff")} />
             </div>
           )}
         </div>
@@ -178,12 +183,15 @@ function DirectionColumn({
   date,
   showBranch,
   noteFor,
+  crewFor,
 }: {
   title: string;
   groups: SlotGroup<BoardStop>[];
   date: string;
   showBranch: boolean;
   noteFor: (s: BoardStop) => string | null;
+  /** Absent until AE's Desk drafts this direction (or while the hub is off). */
+  crewFor?: (s: BoardStop) => HubCrewStop[] | undefined;
 }) {
   return (
     <div className="space-y-4">
@@ -199,7 +207,7 @@ function DirectionColumn({
             </p>
             <div className="divide-y">
               {g.stops.map((s) => (
-                <StopRow key={s.key} stop={s} date={date} showBranch={showBranch} dayNote={noteFor(s)} />
+                <StopRow key={s.key} stop={s} date={date} showBranch={showBranch} dayNote={noteFor(s)} crewFor={crewFor} />
               ))}
             </div>
           </div>
@@ -221,13 +229,17 @@ function StopRow({
   date,
   showBranch,
   dayNote,
+  crewFor,
 }: {
   stop: BoardStop;
   date: string;
   showBranch: boolean;
   dayNote: string | null;
+  crewFor?: (s: BoardStop) => HubCrewStop[] | undefined;
 }) {
   const owner = stop.owner;
+  // As AE: only runs that travel get a van. Branch moves are not sent to AE.
+  const showCrew = !!crewFor && !stop.struck && !(stop.source !== "regular" && stop.purpose === "transfer");
   const transfer = useTransferLabel(stop.transferFromBranchId, stop.transferToBranchId);
   const vet = vetLine(stop);
   const struck = stop.struck ? "line-through text-muted-foreground" : "";
@@ -253,6 +265,7 @@ function StopRow({
           <span className={`capitalize truncate ${struck}`}>{name}</span>
         )}
         <VaccineStatusBadge petId={stop.petId} variant="dot" />
+        {showCrew && crewFor && <CrewCheck petName={stop.pet?.name ?? "This dog"} stops={crewFor(stop)} />}
         {showBranch && <BranchBadge branchId={stop.branchId} />}
         {stop.badge === "one_off" && (
           <Badge variant="outline" className={`shrink-0 ${TONE.warn.badge}`}>

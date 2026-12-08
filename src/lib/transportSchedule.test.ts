@@ -63,10 +63,22 @@ describe("mergeDemand", () => {
     expect(pickup.badge).toBe("cancelled");
   });
 
-  it("lets an approved cancel-day strike a one-off for that day too", () => {
-    const stops = mergeDemand([row({ source: "request", run_time: "09:00:00" }), row({ source: "skip" })]);
+  it("strikes a one-off the SQL marks cancelled by an earlier-booked cancel-day", () => {
+    const stops = mergeDemand([row({ source: "request", run_time: "09:00:00", struck: "Cancelled" }), row({ source: "skip" })]);
     expect(liveStops(stops)).toHaveLength(0);
     expect(stops[0].struck).toBe("Cancelled");
+  });
+
+  it("keeps a one-off booked after the cancel-day live (cancel 9:00, re-book 8:00)", () => {
+    const stops = mergeDemand([
+      row({ source: "request", source_id: "old", run_time: "09:00:00", struck: "Cancelled" }),
+      row({ source: "skip", source_id: "skip" }),
+      row({ source: "request", source_id: "new", run_time: "08:00:00" }),
+    ]);
+    expect(liveStops(stops)).toHaveLength(1);
+    expect(stops[0].struck).toBeNull();
+    expect(stops[0].sourceId).toBe("new");
+    expect(stops[0].time).toBe("08:00");
   });
 
   it("does not let a skip remove a boarding run", () => {

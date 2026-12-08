@@ -22,6 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+import { EPC_DISCOUNT_PCT, epcDiscountReason } from "@/lib/epcDiscount";
 import type { DogSizeFormValue } from "@/lib/dogSizeForm";
 import { petSizeToDogSizeFormValue } from "@/lib/dogSizeForm";
 import {
@@ -504,6 +505,17 @@ export function GroomingPetDraftCard({
         )}
       >
         <Label>Discount %</Label>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant={draft.discountPct.trim() === String(EPC_DISCOUNT_PCT) ? "default" : "outline"}
+            onClick={() => onChange({ discountPct: String(EPC_DISCOUNT_PCT) })}
+            title={epcDiscountReason()}
+          >
+            EPC holder 15%
+          </Button>
+        </div>
         <Input
           type="number"
           min={0}

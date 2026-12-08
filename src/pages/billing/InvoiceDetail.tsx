@@ -46,6 +46,12 @@ import {
   resolveAdjustmentDiscountAmount,
 } from "@/lib/invoiceAdjustmentDiscount";
 import { applyInvoiceDiscountAdjustment, isDiscountAdjustmentType } from "@/lib/invoiceRecalc";
+import {
+  EPC_DISCOUNT_PCT,
+  epcDiscountReason,
+  isEpcDiscountReason,
+  resolveEpcAdjustment,
+} from "@/lib/epcDiscount";
 import { DeleteInvoiceDialog } from "@/components/billing/DeleteInvoiceDialog";
 import { InvoiceLedgerCard } from "@/components/billing/InvoiceLedgerCard";
 import { DuplicatePaymentConfirmDialog } from "@/components/billing/DuplicatePaymentConfirmDialog";
@@ -354,21 +360,28 @@ export default function InvoiceDetailPage() {
     }
     const entered = Math.abs(parseFloat(adjustAmount));
     if (!entered || Number.isNaN(entered)) return toast.error("Invalid adjustment amount.");
-    if (isPercentDiscountAdjustmentType(adjustType) && adjustDiscountMode === "percent" && entered > 100) {
+    const subtotal = computed.lineSubtotal;
+    const baseMode: InvoiceDiscountMode = isPercentDiscountAdjustmentType(adjustType)
+      ? adjustDiscountMode
+      : "flat";
+    const epc = resolveEpcAdjustment({
+      reason: adjustReason.trim(),
+      mode: baseMode,
+      enteredValue: entered,
+      subtotal,
+    });
+    const mode = isEpcDiscountReason(adjustReason) ? epc.mode : baseMode;
+    const value = isEpcDiscountReason(adjustReason) ? epc.value : entered;
+    if (isPercentDiscountAdjustmentType(adjustType) && mode === "percent" && value > 100) {
       return toast.error("Discount percentage cannot exceed 100%.");
     }
-    const subtotal = computed.lineSubtotal;
-    const amount = resolveAdjustmentDiscountAmount(
-      isPercentDiscountAdjustmentType(adjustType) ? adjustDiscountMode : "flat",
-      entered,
-      subtotal,
-    );
+    const amount = isEpcDiscountReason(adjustReason)
+      ? epc.amountAed
+      : resolveAdjustmentDiscountAmount(mode, value, subtotal);
     if (!amount) return toast.error("Discount must be greater than zero.");
-    const reason = discountReasonWithMode(
-      adjustReason.trim(),
-      isPercentDiscountAdjustmentType(adjustType) ? adjustDiscountMode : "flat",
-      entered,
-    );
+    const reason = isEpcDiscountReason(adjustReason)
+      ? epc.reason
+      : discountReasonWithMode(adjustReason.trim(), mode, value);
     const { error } = await supabase.from("billing_adjustments").insert({
       owner_id: inv.owner_id,
       invoice_id: inv.id,
@@ -594,7 +607,14 @@ export default function InvoiceDetailPage() {
                 <span className="tabular-nums">−{aed(line.amount)}</span>
               </div>
             ))}
-            <div className="flex justify-between"><span className="text-muted-foreground">Total discount</span><span>{aed(computed.totalDiscount)}</span></div>
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">
+                {approvedDiscountLines.some((l) => /\bepc\b/i.test(l.label)) && computed.totalDiscount > 0
+                  ? (approvedDiscountLines.find((l) => /\bepc\b/i.test(l.label))?.label.split(" — ")[0] ?? "Total discount")
+                  : "Total discount"}
+              </span>
+              <span>{aed(computed.totalDiscount)}</span>
+            </div>
             <div className="flex justify-between"><span className="text-muted-foreground">Subtotal (ex VAT)</span><span>{aed(computed.netExVat)}</span></div>
             <div className="flex justify-between"><span className="text-muted-foreground">{vatLineLabel()}</span><span>{aed(computed.vat)}</span></div>
             <div className="flex justify-between font-semibold text-base pt-2 border-t"><span>Grand total (incl. VAT)</span><span>{aed(computed.grandTotal)}</span></div>
@@ -856,6 +876,13 @@ export default function InvoiceDetailPage() {
               onModeChange={setAdjustDiscountMode}
               value={adjustAmount}
               onValueChange={setAdjustAmount}
+              epcSelected={isEpcDiscountReason(adjustReason)}
+              onApplyEpc={() => {
+                setAdjustType("discount_override");
+                setAdjustDiscountMode("percent");
+                setAdjustAmount(String(EPC_DISCOUNT_PCT));
+                setAdjustReason(epcDiscountReason());
+              }}
             />
             <Label>Reason</Label>
             <Textarea value={adjustReason} onChange={(e) => setAdjustReason(e.target.value)} />

@@ -13,7 +13,66 @@ const META_PREFIXES = [
   "discount:",
   "estimated pickup:",
   "station:",
+  "moved:",
 ] as const;
+
+/** Prior schedule-move audit lines kept in appointment notes. */
+export function scheduleMoveHistoryFromNotes(notes: string | null | undefined): string[] {
+  if (!notes) return [];
+  return notes
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.toLowerCase().startsWith("moved:"));
+}
+
+/** One-line move audit: from → to, staff, time. */
+export function formatScheduleMoveLine(params: {
+  fromDate: string;
+  fromTime: string | null | undefined;
+  fromStation: string;
+  toDate: string;
+  toTime: string | null | undefined;
+  toStation: string;
+  staff: string;
+  at?: Date;
+}): string {
+  const fmtTime = (t: string | null | undefined) => {
+    if (!t?.trim()) return "unscheduled";
+    const m = /^(\d{1,2}):(\d{2})/.exec(t.trim());
+    if (!m) return t.trim();
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    const suffix = h >= 12 ? "PM" : "AM";
+    const h12 = h % 12 || 12;
+    return `${h12}:${String(min).padStart(2, "0")} ${suffix}`;
+  };
+  const when = params.at ?? new Date();
+  const stamp = `${when.getFullYear()}-${String(when.getMonth() + 1).padStart(2, "0")}-${String(when.getDate()).padStart(2, "0")} ${String(when.getHours()).padStart(2, "0")}:${String(when.getMinutes()).padStart(2, "0")}`;
+  const from = `${params.fromDate} ${fmtTime(params.fromTime)} ${params.fromStation}`;
+  const to = `${params.toDate} ${fmtTime(params.toTime)} ${params.toStation}`;
+  const staff = params.staff.trim() || "staff";
+  return `Moved: ${from} → ${to} by ${staff} at ${stamp}`;
+}
+
+export function scheduleChanged(params: {
+  fromDate: string;
+  fromTime: string | null | undefined;
+  fromStationId: string | null | undefined;
+  toDate: string;
+  toTime: string | null | undefined;
+  toStationId: string | null | undefined;
+}): boolean {
+  const normTime = (t: string | null | undefined) => {
+    if (!t?.trim()) return "";
+    const m = /^(\d{1,2}):(\d{2})/.exec(t.trim());
+    return m ? `${m[1].padStart(2, "0")}:${m[2]}` : t.trim();
+  };
+  return (
+    params.fromDate !== params.toDate ||
+    normTime(params.fromTime) !== normTime(params.toTime) ||
+    (params.fromStationId ?? null) !== (params.toStationId ?? null)
+  );
+}
 
 export function groomingStationLabel(station: GroomingStationNumber): string {
   return GROOMING_STATION_LABELS[station - 1];

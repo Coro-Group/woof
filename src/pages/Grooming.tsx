@@ -103,6 +103,7 @@ import {
 import {
   logGroomingCapacityOverride,
   rpcValidateGroomingAppt,
+  useGroomingDay,
 } from "@/hooks/useGroomingCapacity";
 import {
   maxDurationMinutesForTimeInput,
@@ -110,6 +111,16 @@ import {
   warningsToScheduleConflicts,
   type GroomingScheduleConflict,
 } from "@/lib/groomingScheduleUtils";
+import {
+  formatSuggestionLabel,
+  stationAvailabilityForSlot,
+  suggestFreeStationAndTime,
+} from "@/lib/groomingStationAvailability";
+import {
+  formatScheduleMoveLine,
+  scheduleChanged,
+  scheduleMoveHistoryFromNotes,
+} from "@/lib/groomingAppointmentMeta";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
@@ -165,6 +176,7 @@ import { GroomingGroomerSelect } from "@/components/grooming/GroomingGroomerSele
 import { useGroomingGroomers } from "@/hooks/useGroomingGroomers";
 import {
   activeLinkedStayLabel,
+  formatClock12,
   formatTimeRange,
   groomingBoardPaymentBadgeClass,
   groomingBoardPaymentLabel,
@@ -246,7 +258,14 @@ function appointmentTimeToInputValue(t: string | null): string {
 
 function userVisitNotesFromStored(notes: string | null): string {
   if (!notes) return "";
-  const metaPrefixes = ["services:", "grooming date:", "discount:", "estimated pickup:"];
+  const metaPrefixes = [
+    "services:",
+    "grooming date:",
+    "discount:",
+    "estimated pickup:",
+    "station:",
+    "moved:",
+  ];
   return notes
     .split("\n")
     .filter((l) => !metaPrefixes.some((p) => l.toLowerCase().trimStart().startsWith(p)))
@@ -551,6 +570,47 @@ const GroomingPage = () => {
 
   const { data: groomers = [] } = useGroomingGroomers();
 
+  const editDateIso = format(editApptDate, "yyyy-MM-dd");
+  const { data: editDayData } = useGroomingDay(editAppt ? editDateIso : "");
+  const editDayVisits = useMemo(
+    () =>
+      (editDayData?.pinned ?? []).map((a) => ({
+        id: a.id,
+        station_id: a.station_id,
+        appointment_time: a.appointment_time,
+        duration_minutes: a.duration_minutes,
+        status: a.status,
+        no_show: a.no_show,
+      })),
+    [editDayData?.pinned],
+  );
+  const editStationAvailability = useMemo(() => {
+    if (!editApptTime.trim()) {
+      return groomingStations.map((s) => ({ id: s.id, name: s.name, free: true }));
+    }
+    return stationAvailabilityForSlot({
+      stations: groomingStations,
+      startHHMM: editApptTime,
+      durationMinutes: editDurationMin,
+      visits: editDayVisits,
+      excludeAppointmentId: editAppt?.id,
+    });
+  }, [editAppt?.id, editApptTime, editDurationMin, editDayVisits, groomingStations]);
+  const editScheduleSuggestion = useMemo(() => {
+    if (!editApptTime.trim() || groomingStations.length === 0) return null;
+    return suggestFreeStationAndTime({
+      stations: groomingStations,
+      startHHMM: editApptTime,
+      durationMinutes: editDurationMin,
+      visits: editDayVisits,
+      excludeAppointmentId: editAppt?.id,
+    });
+  }, [editAppt?.id, editApptTime, editDurationMin, editDayVisits, groomingStations]);
+  const editSelectedStationBusy = useMemo(() => {
+    if (!editStationId || !editApptTime.trim()) return false;
+    return editStationAvailability.some((s) => s.id === editStationId && !s.free);
+  }, [editStationAvailability, editStationId, editApptTime]);
+
   const transitionActionAppt = useCallback(
     (toStatus: string, successMessage: string, opts?: { isUndo?: boolean }) => {
       if (!actionAppt) return;
@@ -758,14 +818,38 @@ const GroomingPage = () => {
         GROOMING_SERVICE_CHECKBOX_OPTIONS.find((o) => o.value === svc)?.label ?? svc,
       )
       .join(", ");
+    const appointmentDate = format(editApptDate, "yyyy-MM-dd");
+    const stationNameById = (id: string | null | undefined) =>
+      groomingStations.find((s) => s.id === id)?.name ?? (id ? "Station" : "Unassigned");
+    const priorMoveLines = scheduleMoveHistoryFromNotes(editAppt.notes);
+    const didMove = scheduleChanged({
+      fromDate: editAppt.appointment_date,
+      fromTime: editAppt.appointment_time,
+      fromStationId: editAppt.station_id,
+      toDate: appointmentDate,
+      toTime: hasTime ? editApptTime : null,
+      toStationId: editStationId,
+    });
+    const moveLine = didMove
+      ? formatScheduleMoveLine({
+          fromDate: editAppt.appointment_date,
+          fromTime: editAppt.appointment_time,
+          fromStation: stationNameById(editAppt.station_id),
+          toDate: appointmentDate,
+          toTime: hasTime ? editApptTime : null,
+          toStation: stationNameById(editStationId),
+          staff: staffName.trim() || session?.user?.email || "staff",
+        })
+      : null;
     const metaNotes = [
       selectedServiceLabels ? `Services: ${selectedServiceLabels}` : null,
-      `Grooming date: ${format(editApptDate, "yyyy-MM-dd")}`,
+      `Grooming date: ${appointmentDate}`,
       `Estimated pickup: ${estimatedPickupFromStartAndDuration(editApptTime, editDurationMin)}`,
+      ...priorMoveLines,
+      moveLine,
     ].filter(Boolean);
     const composedNotes = [editVisitNotes.trim(), ...metaNotes].filter(Boolean).join("\n");
 
-    const appointmentDate = format(editApptDate, "yyyy-MM-dd");
     const hasSchedule = hasTime && !!editStationId;
     let warnings: { code: string; msg: string }[] = [];
     if (hasSchedule) {
@@ -1583,20 +1667,62 @@ const GroomingPage = () => {
                       value={editStationId ?? "__none__"}
                       onValueChange={(v) => setEditStationId(v === "__none__" ? null : v)}
                     >
-                      <SelectTrigger>
+                      <SelectTrigger data-testid="grooming-edit-station">
                         <SelectValue placeholder="Select station" />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="__none__">Unassigned</SelectItem>
-                        {groomingStations.map((s) => (
-                          <SelectItem key={s.id} value={s.id}>
+                        {editStationAvailability.map((s) => (
+                          <SelectItem key={s.id} value={s.id} disabled={!s.free}>
                             {s.name}
+                            {editApptTime.trim()
+                              ? s.free
+                                ? " · Free"
+                                : " · Busy"
+                              : ""}
                           </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
+                    {editApptTime.trim() ? (
+                      <p className="text-xs text-muted-foreground">
+                        Free/busy for {formatClock12(editApptTime)} · {editDurationMin} min on{" "}
+                        {editDateIso}
+                      </p>
+                    ) : null}
                   </div>
                 </div>
+                {editApptTime.trim() &&
+                (editSelectedStationBusy ||
+                  (editStationId == null && editScheduleSuggestion)) ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950">
+                    <span>
+                      {editSelectedStationBusy
+                        ? "Selected station is busy for this slot."
+                        : "No station selected."}{" "}
+                      {editScheduleSuggestion
+                        ? `Suggested: ${formatSuggestionLabel(editScheduleSuggestion)}.`
+                        : "No free station/time left today."}
+                    </span>
+                    {editScheduleSuggestion ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="border-amber-400 bg-white"
+                        data-testid="grooming-edit-use-suggestion"
+                        onClick={() => {
+                          setEditStationId(editScheduleSuggestion.stationId);
+                          if (editScheduleSuggestion.timeChanged) {
+                            setEditApptTime(editScheduleSuggestion.timeHHMM);
+                          }
+                        }}
+                      >
+                        Use suggestion
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-2">
                     <Label>Duration (minutes)</Label>

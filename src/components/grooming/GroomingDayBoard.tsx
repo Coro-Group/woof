@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { format, parse, parseISO } from "date-fns";
 import { Pencil, TriangleAlert } from "lucide-react";
@@ -23,7 +23,12 @@ import { GroomingConflictOverrideDialog } from "@/components/grooming/GroomingCo
 import { ownerDisplayName } from "@/lib/bookingUtils";
 import type { GroomingScheduleConflict } from "@/lib/groomingScheduleUtils";
 import { labelForGroomingService } from "@/lib/groomingCatalog";
-import { parseGroomingMeta } from "@/lib/groomingAppointmentMeta";
+import {
+  formatScheduleMoveLine,
+  parseGroomingMeta,
+  scheduleChanged,
+  scheduleMoveHistoryFromNotes,
+} from "@/lib/groomingAppointmentMeta";
 import {
   activeLinkedStayLabel,
   clockMinutes,
@@ -116,7 +121,14 @@ function blockStyle(startMin: number, durationMin: number) {
 
 function userVisitNotesFromStored(notes: string | null | undefined): string | null {
   if (!notes?.trim()) return null;
-  const metaPrefixes = ["services:", "grooming date:", "discount:", "estimated pickup:"];
+  const metaPrefixes = [
+    "services:",
+    "grooming date:",
+    "discount:",
+    "estimated pickup:",
+    "station:",
+    "moved:",
+  ];
   const text = notes
     .split("\n")
     .filter((l) => !metaPrefixes.some((p) => l.toLowerCase().trimStart().startsWith(p)))
@@ -124,6 +136,39 @@ function userVisitNotesFromStored(notes: string | null | undefined): string | nu
     .trim();
   return text || null;
 }
+
+function notesWithScheduleMove(
+  notes: string | null | undefined,
+  moveLine: string,
+): string {
+  const metaPrefixes = [
+    "services:",
+    "grooming date:",
+    "discount:",
+    "estimated pickup:",
+    "station:",
+    "moved:",
+  ];
+  const lines = (notes ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+  const visit = lines
+    .filter((l) => !metaPrefixes.some((p) => l.toLowerCase().startsWith(p)))
+    .join("\n")
+    .trim();
+  const systemMeta = lines.filter(
+    (l) =>
+      metaPrefixes.some((p) => l.toLowerCase().startsWith(p)) &&
+      !l.toLowerCase().startsWith("moved:"),
+  );
+  const priorMoves = scheduleMoveHistoryFromNotes(notes);
+  return [visit, ...systemMeta, ...priorMoves, moveLine].filter(Boolean).join("\n");
+}
+
+type BoardDragPayload = {
+  apptId: string;
+  duration: number;
+  groomerName: string | null;
+  source: "backlog" | "pinned";
+};
 
 function toDatetimeLocalValue(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -264,21 +309,87 @@ export function GroomingDayBoard({
     );
   };
 
+  const movePinned = (
+    appt: GroomingPinnedAppt,
+    stationId: string,
+    time: string,
+    groomerName: string | null,
+  ) => {
+    const sameSlot =
+      appt.station_id === stationId &&
+      (appt.appointment_time ?? "").slice(0, 5) === time.slice(0, 5);
+    if (sameSlot) return;
+
+    const fromStation =
+      data?.stations.find((s) => s.station_id === appt.station_id)?.station_name ??
+      "Unassigned";
+    const toStation =
+      data?.stations.find((s) => s.station_id === stationId)?.station_name ?? "Station";
+    const moved = scheduleChanged({
+      fromDate: appt.appointment_date,
+      fromTime: appt.appointment_time,
+      fromStationId: appt.station_id,
+      toDate: date,
+      toTime: time,
+      toStationId: stationId,
+    });
+    const notes = moved
+      ? notesWithScheduleMove(
+          appt.notes,
+          formatScheduleMoveLine({
+            fromDate: appt.appointment_date,
+            fromTime: appt.appointment_time,
+            fromStation,
+            toDate: date,
+            toTime: time,
+            toStation,
+            staff: staffLabel,
+          }),
+        )
+      : appt.notes;
+    const resolvedGroomer =
+      groomerName?.trim() ||
+      appt.grooming_notes?.trim() ||
+      resolveStationGroomer(stationId)?.trim() ||
+      null;
+    void saveAppt({
+      id: appt.id,
+      pet_id: appt.pet_id,
+      owner_id: appt.owner_id,
+      service: appt.service,
+      appointment_date: date,
+      station_id: stationId,
+      appointment_time: time,
+      duration_minutes: appt.duration_minutes ?? 45,
+      groomer_id: appt.groomer_id,
+      grooming_notes: resolvedGroomer,
+      notes,
+    });
+  };
+
   const onLaneDrop = (e: React.DragEvent, stationId: string) => {
     e.preventDefault();
     const raw = e.dataTransfer.getData(DRAG_MIME);
     if (!raw) return;
-    let payload: { apptId: string; duration: number; groomerName: string | null };
+    let payload: BoardDragPayload;
     try {
-      payload = JSON.parse(raw) as typeof payload;
+      payload = JSON.parse(raw) as BoardDragPayload;
     } catch {
       return;
     }
-    const row = data?.backlog.find((b) => b.appt_id === payload.apptId);
-    if (!row) return;
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const startMin = minutesFromTimelineY(e.clientY, rect);
-    placeBacklog(row, stationId, minutesToTimeString(startMin), payload.duration, payload.groomerName);
+    const time = minutesToTimeString(startMin);
+
+    const backlog = data?.backlog.find((b) => b.appt_id === payload.apptId);
+    if (backlog) {
+      placeBacklog(backlog, stationId, time, payload.duration, payload.groomerName);
+      return;
+    }
+    const pinned = data?.pinned.find((a) => a.id === payload.apptId);
+    if (pinned) {
+      movePinned(pinned, stationId, time, payload.groomerName);
+    }
   };
 
   const onLaneClick = (e: React.MouseEvent<HTMLDivElement>, stationId: string) => {
@@ -579,6 +690,7 @@ function PinnedAppointmentCard({
   staffNameById: Map<string, string>;
   onOpen: () => void;
 }) {
+  const suppressClickAfterDrag = useRef(false);
   const start = timeToMinutes(appt.appointment_time);
   if (start == null || !appt.station_id) return null;
 
@@ -621,21 +733,40 @@ function PinnedAppointmentCard({
   const placeLabel = [groomerLabel !== "—" ? groomerLabel : null, stationName].filter(Boolean).join(" · ");
   const invoiceTotal = appt.invoices?.total ?? appt.price;
   const timeLabel = formatTimeRange(appt.appointment_time, duration);
+  const dragPayload: BoardDragPayload = {
+    apptId: appt.id,
+    duration,
+    groomerName: appt.grooming_notes?.trim() || null,
+    source: "pinned",
+  };
 
   return (
     <HoverCard openDelay={200} closeDelay={100}>
       <HoverCardTrigger asChild>
         <button
           type="button"
+          draggable
           data-pinned-block
           data-testid={`grooming-day-card-${appt.id}`}
           className={cn(
-            "absolute left-0.5 right-0.5 z-10 overflow-hidden rounded border border-border/60 bg-card px-1.5 py-0.5 text-left text-[10px] leading-tight shadow-sm hover:z-30 hover:shadow-md border-l-4",
+            "absolute left-0.5 right-0.5 z-10 cursor-grab overflow-hidden rounded border border-border/60 bg-card px-1.5 py-0.5 text-left text-[10px] leading-tight shadow-sm hover:z-30 hover:shadow-md active:cursor-grabbing border-l-4",
             accent,
           )}
           style={style}
+          onDragStart={(e) => {
+            suppressClickAfterDrag.current = false;
+            e.dataTransfer.setData(DRAG_MIME, JSON.stringify(dragPayload));
+            e.dataTransfer.effectAllowed = "move";
+          }}
+          onDrag={() => {
+            suppressClickAfterDrag.current = true;
+          }}
           onClick={(e) => {
             e.stopPropagation();
+            if (suppressClickAfterDrag.current) {
+              suppressClickAfterDrag.current = false;
+              return;
+            }
             onOpen();
           }}
         >
@@ -824,18 +955,19 @@ function FloatingBacklogCard({
     staffNameById,
   });
 
-  const dragPayload = JSON.stringify({
+  const dragPayload: BoardDragPayload = {
     apptId: row.appt_id,
     duration,
     groomerName: groomerName.trim() || null,
-  });
+    source: "backlog",
+  };
 
   return (
     <li
       className="rounded-lg border bg-card p-3 text-sm space-y-2 cursor-grab active:cursor-grabbing"
       draggable
       onDragStart={(e) => {
-        e.dataTransfer.setData(DRAG_MIME, dragPayload);
+        e.dataTransfer.setData(DRAG_MIME, JSON.stringify(dragPayload));
         e.dataTransfer.effectAllowed = "move";
       }}
       data-testid={`grooming-day-board-backlog-${row.appt_id}`}

@@ -95,21 +95,20 @@ CREATE TRIGGER daycare_sessions_sync_credit_units
   FOR EACH ROW
   EXECUTE FUNCTION public.trg_daycare_sessions_sync_credit_units();
 
--- One-shot heal for existing drift (safe to re-run).
-DO $$
-DECLARE
-  r record;
-BEGIN
-  FOR r IN
-    SELECT id
-    FROM public.service_credits
-    WHERE service_code IN ('daycare_full_day', 'daycare_hourly')
-      AND status <> 'revoked'
-  LOOP
-    PERFORM public.sync_daycare_credit_units_from_sessions(r.id);
-  END LOOP;
-END;
-$$;
+-- Optional one-shot heal for existing drift — DO NOT run with the install above
+-- unless you explicitly want to rewrite historic units_consumed. Paste separately:
+-- DO $$
+-- DECLARE r record;
+-- BEGIN
+--   FOR r IN
+--     SELECT id FROM public.service_credits
+--     WHERE service_code IN ('daycare_full_day', 'daycare_hourly')
+--       AND status <> 'revoked'
+--   LOOP
+--     PERFORM public.sync_daycare_credit_units_from_sessions(r.id);
+--   END LOOP;
+-- END;
+-- $$;
 
 GRANT EXECUTE ON FUNCTION public.sync_daycare_credit_units_from_sessions(uuid) TO authenticated, service_role;
 

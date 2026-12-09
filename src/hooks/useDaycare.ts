@@ -6,7 +6,12 @@ import { appendDogSizeToNotes } from "@/lib/dogSizeNotes";
 import { composeNotesWithBillingPath, isDaycareHourlyPending, isHourlyBillingDraft, parseDaycareBillingPath, parseHourlyDraftId, type DaycareBillingPath } from "@/lib/daycareSessionMeta";
 import { COMPLIMENTARY_DAYCARE_SOURCE } from "@/lib/complimentaryDaycare";
 import { DAYCARE_CREDIT_CODES } from "@/lib/daycareCredits";
-import { syncDaycareCreditUnitsFromSessions } from "@/lib/syncDaycareCreditUnits";
+import {
+  assertDaycarePackageHasCapacity,
+  countLinkedSessionsByPackageIds,
+  syncDaycareCreditUnitsFromSessions,
+  withDerivedDaysUsedFromLinkedSessions,
+} from "@/lib/syncDaycareCreditUnits";
 import {
   isSharedHouseholdDaycarePool,
   parseSharedPoolFromInvoiceNotes,
@@ -279,18 +284,27 @@ export function useDaycarePackages(ownerId: string) {
         .in("status", ["active", "expired"])
         .order("expires_at", { ascending: true });
       if (error) throw error;
-      return (data ?? [])
-        .filter((row) => row.units_total - row.units_consumed > 0)
-        .map((row) => {
-          const purchaseGroups =
-            (row as unknown as { purchase_groups?: PurchaseGroupJoin }).purchase_groups ?? null;
-          return mapDaycarePackageRow(
-            row,
-            ownerId,
-            petNameById.get(row.pet_id) ?? null,
-            purchaseGroups,
-          );
-        }) as DaycarePackage[];
+
+      const mapped = (data ?? []).map((row) => {
+        const purchaseGroups =
+          (row as unknown as { purchase_groups?: PurchaseGroupJoin }).purchase_groups ?? null;
+        return mapDaycarePackageRow(
+          row,
+          ownerId,
+          petNameById.get(row.pet_id) ?? null,
+          purchaseGroups,
+        );
+      }) as DaycarePackage[];
+
+      // Derive days_used from linked sessions so UI capacity cannot drift from
+      // service_credits.units_consumed (no historic row writes on read).
+      const linkedCounts = await countLinkedSessionsByPackageIds(
+        supabase,
+        mapped.map((pkg) => pkg.id),
+      );
+      return withDerivedDaysUsedFromLinkedSessions(mapped, linkedCounts).filter(
+        (pkg) => pkg.units_remaining > 0,
+      );
     },
   });
 }
@@ -509,6 +523,11 @@ export function useAddDaycareDay() {
         throw new Error("Pet is already checked in for this date");
       }
 
+      // Never link a package that already has linked_sessions >= total_days.
+      if (package_id) {
+        await assertDaycarePackageHasCapacity(supabase, package_id);
+      }
+
       const baseNotes = appendDogSizeToNotes(remark ?? null, dog_size);
       const notes =
         !package_id && billing_path
@@ -552,8 +571,7 @@ export function useAddDaycareDay() {
         }
       }
 
-      // Heal drift: days_used must match linked sessions (consume may already
-      // have incremented; sync is idempotent when counts already agree).
+      // Keep units_consumed aligned with linked sessions after this write.
       if (package_id) {
         await syncDaycareCreditUnitsFromSessions(supabase, package_id);
       }

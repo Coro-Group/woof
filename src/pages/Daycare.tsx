@@ -40,6 +40,11 @@ import {
   daycarePackageExpiryLabel,
 } from "@/lib/daycarePackageUtils";
 import { daycarePackagePetDisplayTitle } from "@/lib/daycareSharedPool";
+import {
+  isDaycarePackageExhaustedError,
+  resolveDaycareCheckInPackageId,
+  usableDaycarePackagesForPet,
+} from "@/lib/syncDaycareCreditUnits";
 import { useOwner } from "@/hooks/useOwners";
 import { OwnerClientSearch } from "@/components/OwnerClientSearch";
 import { usePets } from "@/hooks/usePets";
@@ -777,14 +782,10 @@ function PlannerTab() {
     }
   }, [packages, packageId, ownerId, setSearchParams]);
 
-  const getUsablePackagesForPet = useCallback((petId: string) => {
-    return (packages ?? []).filter((pkg) => {
-      if (pkg.is_bonus) return false;
-      if ((pkg.days_used ?? 0) >= (pkg.total_days ?? 0)) return false;
-      if (pkg.is_shared_pool) return true;
-      return pkg.pet_id === petId;
-    });
-  }, [packages]);
+  const getUsablePackagesForPet = useCallback(
+    (petId: string) => usableDaycarePackagesForPet(packages ?? [], petId),
+    [packages],
+  );
 
   useEffect(() => {
     setBillingChoiceByPet((prev) => {
@@ -904,6 +905,20 @@ function PlannerTab() {
     const expiredPackageUsed: string[] = [];
     const fallbackSingleIds: string[] = [];
     const privateFlat = checkInDraft.transport_zone === "dubai_private";
+    // Local capacity view so later pets in this batch see packages already claimed.
+    const packagesForBatch = [...(packages ?? [])];
+
+    const bumpPackageUsage = (packageId: string) => {
+      const idx = packagesForBatch.findIndex((pkg) => pkg.id === packageId);
+      if (idx < 0) return;
+      const pkg = packagesForBatch[idx];
+      const days_used = Math.min(pkg.total_days, (pkg.days_used ?? 0) + 1);
+      packagesForBatch[idx] = {
+        ...pkg,
+        days_used,
+        units_remaining: Math.max(0, pkg.total_days - days_used),
+      };
+    };
 
     for (const petId of selectedPetIds) {
       const pet = pets?.find((p) => p.id === petId);
@@ -917,30 +932,46 @@ function PlannerTab() {
         : null;
       const isHourlyBilling = choice === "hourly";
       const isTrainBilling = choice === "train";
-      const chosenPackageId =
-        complimentaryCredit || choice === "single" || isHourlyBilling || isTrainBilling ? null : choice;
-      const chosenCredit = chosenPackageId ? packages?.find((pkg) => pkg.id === chosenPackageId) : null;
-      const billingPath =
-        !chosenPackageId && choice === "single"
-          ? "single"
-          : !chosenPackageId && isHourlyBilling
-            ? "hourly"
-            : !chosenPackageId && isTrainBilling
-              ? "train"
-              : null;
+      const wantsPackagePath =
+        !complimentaryCredit &&
+        choice !== "single" &&
+        !isHourlyBilling &&
+        !isTrainBilling;
 
-      const creditToConsume = complimentaryCredit ?? chosenCredit;
-      try {
-        // Atomic insert + consume: if consume fails, addDay rolls back the session
-        // so package_id cannot linger without a matching days_used increment.
-        const session = await addDay.mutateAsync({
+      const preferredPackageId = wantsPackagePath ? choice : null;
+      const resolvedPackageId = wantsPackagePath
+        ? resolveDaycareCheckInPackageId({
+            preferredPackageId,
+            packages: packagesForBatch,
+            petId,
+          })
+        : null;
+      const chosenCredit = resolvedPackageId
+        ? packagesForBatch.find((pkg) => pkg.id === resolvedPackageId) ?? null
+        : null;
+      const billingPath =
+        complimentaryCredit || chosenCredit
+          ? null
+          : choice === "single"
+            ? "single"
+            : isHourlyBilling
+              ? "hourly"
+              : isTrainBilling
+                ? "train"
+                : "single";
+
+      const tryCheckInWithCredit = async (
+        credit: { id: string; is_expired?: boolean } | null,
+        path: "single" | "hourly" | "train" | null,
+      ) =>
+        addDay.mutateAsync({
           session_date: checkInDraft.session_date,
           pet_id: petId,
           owner_id: ownerId,
-          package_id: creditToConsume?.id ?? null,
-          billing_path: creditToConsume ? null : billingPath,
-          credit_units: creditToConsume ? 1 : undefined,
-          allow_expired_credit: chosenCredit?.is_expired ?? false,
+          package_id: credit?.id ?? null,
+          billing_path: credit ? null : path,
+          credit_units: credit ? 1 : undefined,
+          allow_expired_credit: credit?.is_expired ?? false,
           pickup_used: checkInDraft.pickup_used,
           dropoff_used: checkInDraft.dropoff_used,
           logged_by: checkInDraft.logged_by || null,
@@ -948,48 +979,9 @@ function PlannerTab() {
           dog_size: checkInDraft.dog_size,
         });
 
-        if (isReusedCreate(session.created_at, startedAt)) {
-          successCount += 1;
-          continue;
-        }
-
-        sessionsCreated[petId] = session.id;
-        sessionNotes[petId] = session.notes ?? null;
-        successCount += 1;
-
+      try {
         if (complimentaryCredit) {
-          successfullyComplimentary.push(petId);
-        } else if (chosenCredit) {
-          consumedCreditByPet[petId] = chosenCredit;
-          successfullyCreditCovered.push(petId);
-          if (chosenCredit.is_expired) {
-            expiredPackageUsed.push(petName);
-          }
-        }
-      } catch (error) {
-        const message = extractErrorMessage(error);
-        if (!creditToConsume) {
-          failures.push(`${petName}: ${message}`);
-          continue;
-        }
-
-        // Credit path failed (often insufficient units) — fall back without linking the package.
-        failures.push(
-          `${petName}: credit consumption failed (${message}); charging this check-in instead`,
-        );
-        try {
-          const session = await addDay.mutateAsync({
-            session_date: checkInDraft.session_date,
-            pet_id: petId,
-            owner_id: ownerId,
-            package_id: null,
-            billing_path: "single",
-            pickup_used: checkInDraft.pickup_used,
-            dropoff_used: checkInDraft.dropoff_used,
-            logged_by: checkInDraft.logged_by || null,
-            remark: checkInDraft.remark || null,
-            dog_size: checkInDraft.dog_size,
-          });
+          const session = await tryCheckInWithCredit(complimentaryCredit, null);
           if (isReusedCreate(session.created_at, startedAt)) {
             successCount += 1;
             continue;
@@ -997,10 +989,99 @@ function PlannerTab() {
           sessionsCreated[petId] = session.id;
           sessionNotes[petId] = session.notes ?? null;
           successCount += 1;
-          fallbackSingleIds.push(petId);
-        } catch (fallbackErr) {
-          failures.push(`${petName}: ${extractErrorMessage(fallbackErr)}`);
+          successfullyComplimentary.push(petId);
+          continue;
         }
+
+        if (chosenCredit) {
+          try {
+            const session = await tryCheckInWithCredit(chosenCredit, null);
+            if (isReusedCreate(session.created_at, startedAt)) {
+              successCount += 1;
+              continue;
+            }
+            sessionsCreated[petId] = session.id;
+            sessionNotes[petId] = session.notes ?? null;
+            successCount += 1;
+            consumedCreditByPet[petId] = chosenCredit;
+            successfullyCreditCovered.push(petId);
+            bumpPackageUsage(chosenCredit.id);
+            if (chosenCredit.is_expired) {
+              expiredPackageUsed.push(petName);
+            }
+            continue;
+          } catch (creditErr) {
+            const message = extractErrorMessage(creditErr);
+            const exhausted = isDaycarePackageExhaustedError(creditErr);
+            // Preferred/resolved package failed — try next active package, then daily invoice.
+            const nextPackageId = resolveDaycareCheckInPackageId({
+              preferredPackageId: null,
+              packages: packagesForBatch,
+              petId,
+              excludePackageIds: [chosenCredit.id],
+            });
+            const nextCredit = nextPackageId
+              ? packagesForBatch.find((pkg) => pkg.id === nextPackageId) ?? null
+              : null;
+
+            if (nextCredit) {
+              failures.push(
+                `${petName}: ${exhausted ? "package used up" : `credit failed (${message})`}; using next package`,
+              );
+              try {
+                const session = await tryCheckInWithCredit(nextCredit, null);
+                if (isReusedCreate(session.created_at, startedAt)) {
+                  successCount += 1;
+                  continue;
+                }
+                sessionsCreated[petId] = session.id;
+                sessionNotes[petId] = session.notes ?? null;
+                successCount += 1;
+                consumedCreditByPet[petId] = nextCredit;
+                successfullyCreditCovered.push(petId);
+                bumpPackageUsage(nextCredit.id);
+                if (nextCredit.is_expired) {
+                  expiredPackageUsed.push(petName);
+                }
+                continue;
+              } catch (nextErr) {
+                failures.push(
+                  `${petName}: next package failed (${extractErrorMessage(nextErr)}); charging daily instead`,
+                );
+              }
+            } else {
+              failures.push(
+                `${petName}: ${exhausted ? "package used up" : `credit failed (${message})`}; charging daily instead`,
+              );
+            }
+
+            const session = await tryCheckInWithCredit(null, "single");
+            if (isReusedCreate(session.created_at, startedAt)) {
+              successCount += 1;
+              continue;
+            }
+            sessionsCreated[petId] = session.id;
+            sessionNotes[petId] = session.notes ?? null;
+            successCount += 1;
+            fallbackSingleIds.push(petId);
+            continue;
+          }
+        }
+
+        // Explicit single / hourly / train, or no usable package left.
+        const session = await tryCheckInWithCredit(null, billingPath);
+        if (isReusedCreate(session.created_at, startedAt)) {
+          successCount += 1;
+          continue;
+        }
+        sessionsCreated[petId] = session.id;
+        sessionNotes[petId] = session.notes ?? null;
+        successCount += 1;
+        if (wantsPackagePath && !chosenCredit) {
+          fallbackSingleIds.push(petId);
+        }
+      } catch (error) {
+        failures.push(`${petName}: ${extractErrorMessage(error)}`);
       }
     }
 

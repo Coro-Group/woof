@@ -3,41 +3,11 @@ import type { Database } from "@/integrations/supabase/types";
 import { HOURLY_PLACEHOLDER_SERVICE_TYPE, removeSingleSessionFromDraft } from "@/lib/daycareHourlyDraftInvoice";
 import { parseHourlyDraftId } from "@/lib/daycareSessionMeta";
 import { withoutSupersededInvoices } from "@/lib/invoiceStatus";
+import { syncDaycareCreditUnitsFromSessions } from "@/lib/syncDaycareCreditUnits";
 import { canVoidInvoiceStatus, loadInvoiceVoidPreview, voidInvoice, type InvoiceVoidPreview } from "@/lib/voidInvoice";
 
 type DaycareSession = Database["public"]["Tables"]["daycare_sessions"]["Row"];
 type InvoiceRow = Database["public"]["Tables"]["invoices"]["Row"];
-
-async function creditUnitsToRestore(
-  sessionId: string,
-  creditId: string,
-  serviceCode: string,
-): Promise<number> {
-  if (serviceCode !== "daycare_hourly") return 1;
-
-  const { data: invoices } = await withoutSupersededInvoices(
-    supabase.from("invoices").select("id").eq("service_id", sessionId).limit(1),
-  );
-
-  const invoiceId = invoices?.[0]?.id;
-  if (!invoiceId) return 1;
-
-  const { data: lines } = await supabase
-    .from("invoice_line_items")
-    .select("quantity, description")
-    .eq("invoice_id", invoiceId);
-
-  const hourlyLine = (lines ?? []).find((line) => /hourly/i.test(line.description ?? ""));
-  if (hourlyLine && hourlyLine.quantity > 0) {
-    const fromDescription = hourlyLine.description?.match(/\(([\d.]+)\s*hr\)/i)?.[1];
-    if (fromDescription) {
-      const parsed = Number(fromDescription);
-      if (Number.isFinite(parsed) && parsed > 0) return parsed;
-    }
-    return hourlyLine.quantity;
-  }
-  return 1;
-}
 
 type SessionRow = DaycareSession & { pets: { name: string } | null };
 
@@ -166,20 +136,7 @@ export async function cancelDaycareCheckIn(
   const { row, lineRemoval, invoicesToVoid } = await inspectDaycareCancel(sessionId);
   const voidable = invoicesToVoid.filter((invoice) => canVoidInvoiceStatus(invoice.status));
 
-  let unitsToRestore = 0;
-  let creditId: string | null = null;
-  if (row.package_id) {
-    const { data: credit, error: creditErr } = await supabase
-      .from("service_credits")
-      .select("id, service_code, units_consumed")
-      .eq("id", row.package_id)
-      .maybeSingle();
-    if (creditErr) throw creditErr;
-    if (credit && credit.units_consumed > 0) {
-      creditId = credit.id;
-      unitsToRestore = await creditUnitsToRestore(sessionId, credit.id, credit.service_code);
-    }
-  }
+  const linkedCreditId = row.package_id;
 
   if (voidable.length > 0) {
     const reason = input.reason.trim();
@@ -201,18 +158,9 @@ export async function cancelDaycareCheckIn(
     });
   }
 
-  if (creditId && unitsToRestore > 0) {
-    const { error: restoreErr } = await supabase.rpc("restore_service_credit", {
-      p_credit_id: creditId,
-      p_units: unitsToRestore,
-    });
-    if (restoreErr) {
-      throw new Error(
-        `Could not restore package credit (${restoreErr.message}). Apply migration restore_service_credit if missing.`,
-      );
-    }
-  }
-
   const { error: deleteErr } = await supabase.from("daycare_sessions").delete().eq("id", sessionId);
   if (deleteErr) throw deleteErr;
+
+  // days_used (units_consumed) follows linked sessions — not a separate restore RPC.
+  await syncDaycareCreditUnitsFromSessions(supabase, linkedCreditId);
 }

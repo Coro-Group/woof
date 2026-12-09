@@ -6,6 +6,7 @@ import { appendDogSizeToNotes } from "@/lib/dogSizeNotes";
 import { composeNotesWithBillingPath, isDaycareHourlyPending, isHourlyBillingDraft, parseDaycareBillingPath, parseHourlyDraftId, type DaycareBillingPath } from "@/lib/daycareSessionMeta";
 import { COMPLIMENTARY_DAYCARE_SOURCE } from "@/lib/complimentaryDaycare";
 import { DAYCARE_CREDIT_CODES } from "@/lib/daycareCredits";
+import { syncDaycareCreditUnitsFromSessions } from "@/lib/syncDaycareCreditUnits";
 import {
   isSharedHouseholdDaycarePool,
   parseSharedPoolFromInvoiceNotes,
@@ -388,8 +389,9 @@ export type MarkAttendedPayload = AttendancePayload & {
 /**
  * Marks an existing daycare session as attended:
  *   - Sets checked_in=true, checked_in_at=now()
+ *   - Optionally links package_id
  *   - Persists pickup_used, dropoff_used, logged_by, remark(→notes)
- *   - Increments days_used on the linked package by 1
+ *   - Syncs days_used (units_consumed) from linked session count
  */
 export function useMarkSessionAttended() {
   const queryClient = useQueryClient();
@@ -403,9 +405,17 @@ export function useMarkSessionAttended() {
       dropoff_used,
       logged_by,
     }: MarkAttendedPayload) => {
+      const { data: prior, error: priorErr } = await supabase
+        .from("daycare_sessions")
+        .select("package_id")
+        .eq("id", sessionId)
+        .maybeSingle();
+      if (priorErr) throw priorErr;
+
       const updateObj = {
         checked_in:    true,
         checked_in_at: new Date().toISOString(),
+        ...(package_id   !== undefined && { package_id }),
         ...(remark       !== undefined && { notes:        remark       }),
         ...(pickup_used  !== undefined && { pickup_used:  pickup_used  }),
         ...(dropoff_used !== undefined && { dropoff_used: dropoff_used }),
@@ -421,6 +431,12 @@ export function useMarkSessionAttended() {
         .single();
 
       if (sessionErr) throw sessionErr;
+
+      await syncDaycareCreditUnitsFromSessions(supabase, prior?.package_id);
+      await syncDaycareCreditUnitsFromSessions(
+        supabase,
+        (session as DaycareSession).package_id,
+      );
 
       return session as DaycareSession;
     },
@@ -534,6 +550,12 @@ export function useAddDaycareDay() {
             consumeErr.message?.trim() || "Could not deduct package credit for this day",
           );
         }
+      }
+
+      // Heal drift: days_used must match linked sessions (consume may already
+      // have incremented; sync is idempotent when counts already agree).
+      if (package_id) {
+        await syncDaycareCreditUnitsFromSessions(supabase, package_id);
       }
 
       return session as DaycareSession;
@@ -931,7 +953,8 @@ export type DeleteSessionPayload = DaycareCheckInCancelInput & {
 };
 
 /**
- * Cancels a daycare check-in: void linked invoices, restore credit, delete the session.
+ * Cancels a daycare check-in: void linked invoices, delete the session,
+ * then sync package days_used from remaining linked sessions.
  */
 export function useDeleteDaycareSession() {
   const queryClient = useQueryClient();

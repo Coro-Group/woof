@@ -48,7 +48,6 @@ import { supabase } from "@/integrations/supabase/client";
 import {
   useDaycarePackages,
   useOwnerComplimentaryDaycare,
-  useConsumeServiceCredit,
   useSessionsByPackage,
   useAddDaycareDay,
   useUpdateDaycareSession,
@@ -667,7 +666,6 @@ function PlannerTab() {
   const { data: complimentaryCredits } = useOwnerComplimentaryDaycare(ownerId ?? "");
   const selectedPkg = packages?.find((p) => p.id === packageId) ?? null;
   const addDay = useAddDaycareDay();
-  const consumeCredit = useConsumeServiceCredit();
   const { data: sessions, isLoading: sessionsLoading } = useSessionsByPackage(
     packageId ?? "",
     selectedPkg?.pet_id,
@@ -931,13 +929,18 @@ function PlannerTab() {
               ? "train"
               : null;
 
+      const creditToConsume = complimentaryCredit ?? chosenCredit;
       try {
+        // Atomic insert + consume: if consume fails, addDay rolls back the session
+        // so package_id cannot linger without a matching days_used increment.
         const session = await addDay.mutateAsync({
           session_date: checkInDraft.session_date,
           pet_id: petId,
           owner_id: ownerId,
-          package_id: complimentaryCredit?.id ?? chosenPackageId,
-          billing_path: billingPath,
+          package_id: creditToConsume?.id ?? null,
+          billing_path: creditToConsume ? null : billingPath,
+          credit_units: creditToConsume ? 1 : undefined,
+          allow_expired_credit: chosenCredit?.is_expired ?? false,
           pickup_used: checkInDraft.pickup_used,
           dropoff_used: checkInDraft.dropoff_used,
           logged_by: checkInDraft.logged_by || null,
@@ -954,54 +957,50 @@ function PlannerTab() {
         sessionNotes[petId] = session.notes ?? null;
         successCount += 1;
 
-        const creditToConsume = complimentaryCredit ?? chosenCredit;
-        if (creditToConsume) {
-          const consumeUnits = 1;
-          try {
-            await consumeCredit.mutateAsync({
-              creditId: creditToConsume.id,
-              units: consumeUnits,
-              consumedForRefId: session.id,
-              consumedForRefType: "daycare_session",
-              allowExpired: chosenCredit?.is_expired ?? false,
-            });
-            if (complimentaryCredit) {
-              successfullyComplimentary.push(petId);
-            } else if (chosenCredit) {
-              consumedCreditByPet[petId] = chosenCredit;
-              successfullyCreditCovered.push(petId);
-              if (chosenCredit.is_expired) {
-                expiredPackageUsed.push(petName);
-              }
-            }
-          } catch (error) {
-            const message = extractErrorMessage(error);
-            failures.push(`${petName}: credit consumption failed (${message}); charging this check-in instead`);
-            if (chosenCredit?.service_code === "daycare_hourly") {
-              try {
-                await supabase
-                  .from("daycare_sessions")
-                  .update({
-                    package_id: null,
-                    notes: composeNotesWithBillingPath(session.notes, "hourly"),
-                  })
-                  .eq("id", session.id);
-              } catch (updateErr) {
-                failures.push(
-                  `${petName}: could not switch to hourly billing (${extractErrorMessage(updateErr)})`,
-                );
-              }
-            } else {
-              if (complimentaryCredit) {
-                await supabase.from("daycare_sessions").update({ package_id: null }).eq("id", session.id);
-              }
-              fallbackSingleIds.push(petId);
-            }
+        if (complimentaryCredit) {
+          successfullyComplimentary.push(petId);
+        } else if (chosenCredit) {
+          consumedCreditByPet[petId] = chosenCredit;
+          successfullyCreditCovered.push(petId);
+          if (chosenCredit.is_expired) {
+            expiredPackageUsed.push(petName);
           }
         }
       } catch (error) {
         const message = extractErrorMessage(error);
-        failures.push(`${petName}: ${message}`);
+        if (!creditToConsume) {
+          failures.push(`${petName}: ${message}`);
+          continue;
+        }
+
+        // Credit path failed (often insufficient units) — fall back without linking the package.
+        failures.push(
+          `${petName}: credit consumption failed (${message}); charging this check-in instead`,
+        );
+        try {
+          const session = await addDay.mutateAsync({
+            session_date: checkInDraft.session_date,
+            pet_id: petId,
+            owner_id: ownerId,
+            package_id: null,
+            billing_path: "single",
+            pickup_used: checkInDraft.pickup_used,
+            dropoff_used: checkInDraft.dropoff_used,
+            logged_by: checkInDraft.logged_by || null,
+            remark: checkInDraft.remark || null,
+            dog_size: checkInDraft.dog_size,
+          });
+          if (isReusedCreate(session.created_at, startedAt)) {
+            successCount += 1;
+            continue;
+          }
+          sessionsCreated[petId] = session.id;
+          sessionNotes[petId] = session.notes ?? null;
+          successCount += 1;
+          fallbackSingleIds.push(petId);
+        } catch (fallbackErr) {
+          failures.push(`${petName}: ${extractErrorMessage(fallbackErr)}`);
+        }
       }
     }
 

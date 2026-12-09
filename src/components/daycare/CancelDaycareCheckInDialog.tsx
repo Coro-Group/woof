@@ -78,7 +78,8 @@ export function CancelDaycareCheckInDialog({
         <DialogHeader>
           <DialogTitle>Cancel check-in</DialogTitle>
           <DialogDescription>
-            The session is removed and package credit is restored if it was used. A linked invoice is
+            The session is removed and package days used are recalculated from remaining linked
+            sessions. A linked invoice is
             voided, never deleted.
           </DialogDescription>
         </DialogHeader>

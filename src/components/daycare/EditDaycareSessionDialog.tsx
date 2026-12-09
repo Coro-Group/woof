@@ -29,6 +29,8 @@ import {
   timestampOnSessionDate,
   type DaycareSessionTypeChoice,
 } from "@/lib/hourlyDaycareEdit";
+import { composeNotesWithBillingPath } from "@/lib/daycareSessionMeta";
+import { syncDaycareCreditUnitsFromSessions } from "@/lib/syncDaycareCreditUnits";
 import { DAYCARE_HOURLY_UNIT_KEY } from "@/lib/servicePricing";
 import { formatAed } from "@/lib/money";
 import { vatLineLabel } from "@/lib/vatConfig";
@@ -126,11 +128,16 @@ export function EditDaycareSessionDialog({
 
   const handleSave = async () => {
     if (!session || saving) return;
-    if (sessionType === "hourly" && decision.action === "finalise" && computedHours <= 0) {
+    const priorPackageId = session.packageId;
+    const unlinkPackage =
+      !!priorPackageId && sessionType !== "package" && sessionType !== "train";
+    const willFinaliseHourly =
+      sessionType === "hourly" && (decision.action === "finalise" || unlinkPackage);
+    if (willFinaliseHourly && computedHours <= 0) {
       toast.error("Enter check-in and check-out, or a number of hours");
       return;
     }
-    if (sessionType === "hourly" && decision.action === "finalise" && unitRate <= 0) {
+    if (willFinaliseHourly && unitRate <= 0) {
       toast.error("Hourly daycare rate is not set");
       return;
     }
@@ -138,13 +145,34 @@ export function EditDaycareSessionDialog({
     try {
       const checkInAt = checkIn ? timestampOnSessionDate(session.sessionDate, checkIn) : null;
       const checkOutAt = checkOut ? timestampOnSessionDate(session.sessionDate, checkOut) : null;
-      if (decision.action === "finalise") {
+
+      let notesAfterUnlink = session.notes;
+      if (unlinkPackage) {
+        notesAfterUnlink =
+          sessionType === "hourly" || sessionType === "single"
+            ? composeNotesWithBillingPath(session.notes, sessionType)
+            : session.notes;
+        const { error: unlinkErr } = await supabase
+          .from("daycare_sessions")
+          .update({ package_id: null, notes: notesAfterUnlink })
+          .eq("id", session.id);
+        if (unlinkErr) throw unlinkErr;
+        await syncDaycareCreditUnitsFromSessions(supabase, priorPackageId);
+      }
+
+      const shouldFinaliseHourly =
+        sessionType === "hourly" &&
+        (decision.action === "finalise" || unlinkPackage) &&
+        computedHours > 0 &&
+        unitRate > 0;
+
+      if (shouldFinaliseHourly) {
         const result = await finaliseHourlyDaycareSession({
           sessionId: session.id,
           ownerId: session.ownerId,
           petName: session.petName,
           sessionDate: session.sessionDate,
-          notes: session.notes,
+          notes: notesAfterUnlink,
           hours: computedHours,
           unitRate,
           checkInAt,
@@ -162,7 +190,9 @@ export function EditDaycareSessionDialog({
           checkInAt,
           checkOutAt,
         });
-        toast.success("Session times saved");
+        toast.success(
+          unlinkPackage ? "Session updated and package day restored" : "Session times saved",
+        );
         onSaved?.(null);
       }
       onOpenChange(false);
